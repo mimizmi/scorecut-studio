@@ -1,5 +1,5 @@
 import type { AudioTrack, Measure, ProjectData, ScoreDocument, TimeSignature } from "../types/project";
-import { measureCapacityBeats } from "./musicTheory";
+import { measureCapacityBeats, measureEffectiveQuarterBeats } from "./musicTheory";
 
 export interface VoltaSpan {
   numbers: string;
@@ -327,25 +327,31 @@ export function buildTimelineMap(
     };
   }
 
-  // Precompute effective tempo & time signature per canonical measure index
+  // Precompute effective tempo, time signature & true rhythmic quarter-beat duration per measure
   let curTempo = score.defaultTempo;
   let curTs = score.defaultTimeSignature;
   const canonTs: TimeSignature[] = [];
   const canonTempo: number[] = [];
+  const canonBeats: number[] = [];
   const canonNomDur: number[] = [];
   for (const m of score.measures) {
     if (m.tempo !== null && m.tempo !== undefined) curTempo = m.tempo;
     if (m.timeSignature) curTs = m.timeSignature;
     canonTs.push(curTs);
     canonTempo.push(curTempo);
-    const mBeats = measureCapacityBeats(curTs);
+    const mBeats = measureEffectiveQuarterBeats(m, curTs);
+    canonBeats.push(mBeats);
     canonNomDur.push(mBeats * (60 / curTempo));
   }
 
   const { steps, voltaSpans, hasRepeats } = expandPlaybackSequence(score);
   const sCount = steps.length;
   const ciCount = Math.max(0, Math.floor(countInMeasures));
-  const countInSec = ciCount * (canonNomDur[steps[0]?.measureIndex ?? 0] ?? canonNomDur[0]);
+  const firstMIdx = steps[0]?.measureIndex ?? 0;
+  const firstFullMeasureDur =
+    measureCapacityBeats(canonTs[firstMIdx] ?? score.defaultTimeSignature) *
+    (60 / Math.max(20, canonTempo[firstMIdx] ?? score.defaultTempo));
+  const countInSec = ciCount * firstFullMeasureDur;
 
   // Count how many times each measure is played
   const passTotals = new Map<number, number>();
@@ -353,22 +359,34 @@ export function buildTimelineMap(
     passTotals.set(st.measureIndex, (passTotals.get(st.measureIndex) ?? 0) + 1);
   }
 
-  // Build step durations respecting syncStartSec anchors on each measure's FIRST occurrence
+  // Build step durations respecting per-step stepSyncStartSecs (supports repeats!) or legacy measure.syncStartSec
+  const stepSyncMap = score.stepSyncStartSecs ?? {};
   const seenAnchorMeasure = new Set<number>();
   const anchors: Array<{ stepIdx: number; sec: number }> = [];
   const stepNomDurs: number[] = [];
+  let prevAnchorSec = -1;
+
   for (let sIdx = 0; sIdx < sCount; sIdx++) {
     const mIdx = steps[sIdx].measureIndex;
     stepNomDurs.push(canonNomDur[mIdx]);
     const m = score.measures[mIdx];
-    if (
+
+    const stepAnchor = stepSyncMap[String(sIdx)];
+    if (stepAnchor !== undefined && stepAnchor !== null && Number.isFinite(stepAnchor)) {
+      const safeSec = Math.max(prevAnchorSec + 0.05, Math.max(0, Number(stepAnchor)));
+      anchors.push({ stepIdx: sIdx, sec: safeSec });
+      prevAnchorSec = safeSec;
+      seenAnchorMeasure.add(mIdx);
+    } else if (
       !seenAnchorMeasure.has(mIdx) &&
       m.syncStartSec !== null &&
       m.syncStartSec !== undefined &&
       Number.isFinite(m.syncStartSec)
     ) {
       seenAnchorMeasure.add(mIdx);
-      anchors.push({ stepIdx: sIdx, sec: Math.max(0, m.syncStartSec) });
+      const safeSec = Math.max(prevAnchorSec + 0.05, Math.max(0, m.syncStartSec));
+      anchors.push({ stepIdx: sIdx, sec: safeSec });
+      prevAnchorSec = safeSec;
     }
   }
 
@@ -381,10 +399,27 @@ export function buildTimelineMap(
     }
     starts[sCount] = t;
   } else {
+    // Infer initial/trailing local tempo scale from nearest anchored interval so un-anchored tail doesn't snap to old BPM
+    let leadScale = 1.0;
+    let tailScale = 1.0;
+    if (anchors.length >= 2) {
+      const a0 = anchors[0];
+      const a1 = anchors[1];
+      let leadNom = 0;
+      for (let k = a0.stepIdx; k < a1.stepIdx; k++) leadNom += stepNomDurs[k];
+      if (leadNom > 0.01) leadScale = Math.max(0.25, Math.min(4.0, (a1.sec - a0.sec) / leadNom));
+
+      const al0 = anchors[anchors.length - 2];
+      const al1 = anchors[anchors.length - 1];
+      let tailNom = 0;
+      for (let k = al0.stepIdx; k < al1.stepIdx; k++) tailNom += stepNomDurs[k];
+      if (tailNom > 0.01) tailScale = Math.max(0.25, Math.min(4.0, (al1.sec - al0.sec) / tailNom));
+    }
+
     const first = anchors[0];
     starts[first.stepIdx] = first.sec;
     for (let i = first.stepIdx - 1; i >= 0; i--) {
-      starts[i] = Math.max(0, starts[i + 1] - stepNomDurs[i]);
+      starts[i] = Math.max(0, starts[i + 1] - stepNomDurs[i] * leadScale);
     }
     for (let a = 0; a < anchors.length - 1; a++) {
       const i0 = anchors[a].stepIdx;
@@ -405,7 +440,7 @@ export function buildTimelineMap(
     const last = anchors[anchors.length - 1];
     starts[last.stepIdx] = last.sec;
     for (let i = last.stepIdx; i < sCount; i++) {
-      starts[i + 1] = starts[i] + stepNomDurs[i];
+      starts[i + 1] = starts[i] + stepNomDurs[i] * tailScale;
     }
   }
 
@@ -420,6 +455,12 @@ export function buildTimelineMap(
     const s = ms + countInSec;
     const e = me + countInSec;
     const m = score.measures[mIdx];
+    const effQBeats = canonBeats[mIdx];
+    const durSec = e - s;
+    const hasStepAnchor =
+      stepSyncMap[String(sIdx)] !== undefined && stepSyncMap[String(sIdx)] !== null;
+    const hasLegacyAnchor =
+      st.passNumber === 1 && m.syncStartSec !== null && m.syncStartSec !== undefined;
     measureTimings.push({
       stepIndex: sIdx,
       measureIndex: mIdx,
@@ -430,11 +471,11 @@ export function buildTimelineMap(
       endSec: e,
       musicalStartSec: ms,
       musicalEndSec: me,
-      durationSec: e - s,
+      durationSec: durSec,
       timeSignature: canonTs[mIdx],
-      tempo: canonTempo[mIdx],
-      totalQuarterBeats: measureCapacityBeats(canonTs[mIdx]),
-      hasSyncAnchor: m.syncStartSec !== null && m.syncStartSec !== undefined,
+      tempo: Math.round((effQBeats * 60) / Math.max(0.05, durSec) * 10) / 10,
+      totalQuarterBeats: effQBeats,
+      hasSyncAnchor: hasStepAnchor || hasLegacyAnchor,
       jumpLabel: st.jumpLabel,
       jumpFromEnd: st.jumpFromEnd,
     });
@@ -554,7 +595,9 @@ export function locatePlayhead(timeline: TimelineMap, timeSec: number): Playhead
   const mt = timings[found];
   const prog = Math.max(0, Math.min(1, (t - mt.startSec) / Math.max(0.01, mt.durationSec)));
   const qBeat = prog * mt.totalQuarterBeats;
-  const beatNum = Math.min(mt.timeSignature.beats, Math.floor(prog * mt.timeSignature.beats) + 1);
+  const beatUnitQ = 4 / Math.max(1, mt.timeSignature.beatType);
+  const effBeatCount = Math.max(1, Math.round(mt.totalQuarterBeats / beatUnitQ));
+  const beatNum = Math.min(effBeatCount, Math.floor(qBeat / beatUnitQ) + 1);
 
   return {
     phase: "playing",
@@ -580,4 +623,132 @@ export function formatTimecode(sec: number): string {
   const secs = Math.floor(s % 60);
   const cs = Math.floor((s - Math.floor(s)) * 100);
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(cs).padStart(2, "0")}`;
+}
+
+/**
+ * Resolve half-time / double-time BPM detection ambiguity against reference score tempo.
+ * E.g. if score is 68 BPM and audio detector picked eighth-note pulse 136 BPM, returns { bpm: 68, beatRatio: 2 }.
+ */
+export function resolveBestAudioBpm(
+  rawBpm: number,
+  referenceTempo: number
+): { bpm: number; beatRatio: number } {
+  if (!Number.isFinite(rawBpm) || rawBpm <= 0) {
+    return { bpm: Math.max(30, referenceTempo || 100), beatRatio: 1 };
+  }
+  const ref = Math.max(30, Math.min(240, referenceTempo || 100));
+  const candidates = [
+    { bpm: rawBpm * 0.5, beatRatio: 2 },
+    { bpm: rawBpm, beatRatio: 1 },
+    { bpm: rawBpm * 2.0, beatRatio: 0.5 },
+  ].filter((c) => c.bpm >= 32 && c.bpm <= 240);
+
+  if (candidates.length === 0) return { bpm: Math.round(rawBpm * 10) / 10, beatRatio: 1 };
+
+  let best = candidates.find((c) => c.beatRatio === 1) ?? candidates[0];
+  let bestDist = Math.abs(Math.log2(best.bpm / ref));
+  for (const c of candidates) {
+    // Small penalty on octave shift so we only halve/double when clearly closer to score tempo
+    const dist = Math.abs(Math.log2(c.bpm / ref)) + (c.beatRatio === 1 ? 0 : 0.14);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = c;
+    }
+  }
+  return { bpm: Math.round(best.bpm * 10) / 10, beatRatio: best.beatRatio };
+}
+
+export interface AudioSyncDiagnosis {
+  track: AudioTrack;
+  scoreTempo: number;
+  rawTrackBpm: number;
+  resolvedBpm: number;
+  beatRatio: number;
+  firstOnsetSec: number;
+  musicalFirstEntrySec: number;
+  anchorCount: number;
+  totalSteps: number;
+  bpmDiffPct: number;
+  scoreSpanSec: number;
+  trackSpanSec: number;
+  needsSync: boolean;
+  reason: string;
+}
+
+export function diagnoseAudioScoreSync(
+  project: ProjectData,
+  timeline: TimelineMap,
+  preferredTrackId?: string | null
+): AudioSyncDiagnosis | null {
+  const activeTracks = project.audioTracks.filter((t) => !t.muted);
+  if (activeTracks.length === 0) return null;
+  const track =
+    activeTracks.find((t) => t.id === preferredTrackId) ??
+    activeTracks.find((t) => t.analysis && t.analysis.bpm > 0) ??
+    activeTracks[0];
+  if (!track || !track.analysis) return null;
+
+  const analysis = track.analysis;
+  const scoreTempo = project.score.defaultTempo;
+  const resolved = resolveBestAudioBpm(analysis.bpm, scoreTempo);
+  const firstOnsetSec = analysis.firstOnsetSec ?? analysis.downbeats[0] ?? analysis.beats[0] ?? 0;
+  const musicalFirstEntrySec = Math.max(
+    0,
+    Number((track.offsetSec + Math.max(0, firstOnsetSec - track.trimStartSec)).toFixed(3))
+  );
+
+  const stepMap = project.score.stepSyncStartSecs ?? {};
+  const stepAnchorCount = Object.keys(stepMap).filter((k) => stepMap[k] !== undefined && stepMap[k] !== null).length;
+  const legacyAnchorCount = project.score.measures.filter(
+    (m) => m.syncStartSec !== null && m.syncStartSec !== undefined
+  ).length;
+  const anchorCount = Math.max(stepAnchorCount, legacyAnchorCount);
+  const totalSteps = timeline.measureTimings.length;
+
+  const firstStepMusicalStart = timeline.measureTimings[0]?.musicalStartSec ?? 0;
+  const lastStepMusicalEnd =
+    timeline.measureTimings[totalSteps - 1]?.musicalEndSec ?? Math.max(0, timeline.scoreEndSec - timeline.countInSec);
+  const scoreSpanSec = Math.max(0.1, lastStepMusicalEnd - firstStepMusicalStart);
+
+  const trimStart = Math.max(0, track.trimStartSec);
+  const trimEnd = track.trimEndSec > trimStart ? Math.min(track.duration, track.trimEndSec) : track.duration;
+  const trackSpanSec = Math.max(0.1, trimEnd - Math.max(trimStart, firstOnsetSec));
+
+  const bpmDiffPct = Math.round((Math.abs(scoreTempo - resolved.bpm) / Math.max(20, resolved.bpm)) * 100);
+  const startGapSec = Math.abs(firstStepMusicalStart - musicalFirstEntrySec);
+  const spanRatioDiff = Math.abs(scoreSpanSec - trackSpanSec) / Math.max(4, trackSpanSec);
+
+  let needsSync = false;
+  let reason = `音画节奏已匹配（♩=${Math.round(scoreTempo * 10) / 10}）`;
+
+  if (anchorCount >= Math.min(2, totalSteps)) {
+    needsSync = false;
+    reason = `已锁定 ${anchorCount}/${totalSteps} 个小节拍点锚点`;
+  } else if (bpmDiffPct >= 4) {
+    needsSync = true;
+    reason = `曲谱速度 ♩=${scoreTempo} 与音轨实测 ♩=${resolved.bpm} 偏差 ${bpmDiffPct}%`;
+  } else if (startGapSec >= 0.38) {
+    needsSync = true;
+    reason = `音轨起音点 (${musicalFirstEntrySec.toFixed(2)}s) 与第 1 小节起点 (${firstStepMusicalStart.toFixed(2)}s) 未对齐`;
+  } else if (spanRatioDiff >= 0.14 && totalSteps >= 4) {
+    needsSync = true;
+    reason = `曲谱演奏时长 (${scoreSpanSec.toFixed(1)}s) 与音轨有效时长 (${trackSpanSec.toFixed(1)}s) 存在偏差`;
+  }
+
+  return {
+    track,
+    scoreTempo,
+    rawTrackBpm: analysis.bpm,
+    resolvedBpm: resolved.bpm,
+    beatRatio: resolved.beatRatio,
+    firstOnsetSec,
+    musicalFirstEntrySec,
+    anchorCount,
+    totalSteps,
+    bpmDiffPct,
+    scoreSpanSec,
+    trackSpanSec,
+    needsSync,
+    reason,
+  };
 }

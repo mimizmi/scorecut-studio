@@ -778,6 +778,33 @@ function drawJianpuEvent(
     }
   }
 
+  // Event-level Intro Parentheses "(" before note/rest and ")" after note/rest (supports mid-measure & single-measure "()"!)
+  if (ev.introParenStart || ev.introParenEnd) {
+    const pTopY = y - js * 0.56;
+    const pBotY = y + js * 0.60;
+    if (ev.introParenStart) {
+      const hasAcc =
+        ev.type === "note" &&
+        evL.noteheads.length > 0 &&
+        Boolean(evL.noteheads[evL.noteheads.length - 1].jianpu.accidental);
+      const graceCount = isPureJianpu ? (ev.graceNotes?.length ?? 0) : 0;
+      const leftOff = js * (0.48 + (hasAcc ? 0.30 : 0) + graceCount * 0.40);
+      const lx = Math.max(evL.x + 1, cx - leftOff);
+      drawIntroParen(ctx, lx, pTopY, pBotY, "left", baseColor);
+    }
+    if (ev.introParenEnd) {
+      const lastAnchorX =
+        evL.dashXs.length > 0 ? evL.dashXs[evL.dashXs.length - 1] : cx;
+      const dotExtra = ev.dots > 0 && evL.dashXs.length === 0 ? ev.dots * 0.24 + 0.16 : 0;
+      const breathExtra = isPureJianpu && ev.articulation === "breath" ? 0.32 : 0;
+      const rx = Math.min(
+        evL.x + evL.width - 1,
+        lastAnchorX + js * (0.46 + dotExtra + breathExtra)
+      );
+      drawIntroParen(ctx, rx, pTopY, pBotY, "right", baseColor);
+    }
+  }
+
   ctx.restore();
 }
 
@@ -845,6 +872,24 @@ function drawNoteEvent(
     ctx.textBaseline = "alphabetic";
     ctx.fillText(ev.lyric, evL.centerX, row.lyricY);
     ctx.restore();
+  }
+
+  // Event-level Intro Parentheses on 5-line Staff when pure Jianpu row is hidden (viewMode === "staff")
+  if (showStaff && row.jianpuY === null && (ev.introParenStart || ev.introParenEnd)) {
+    const pTopY = row.topY - ls * 0.35;
+    const pBotY = row.bottomY + ls * 0.35;
+    if (ev.introParenStart) {
+      const hasAcc = evL.noteheads.some((nh) => nh.accidentalToDraw !== null);
+      const lx = Math.max(evL.x + 2, evL.centerX - ls * (hasAcc ? 2.1 : 1.35));
+      drawIntroParen(ctx, lx, pTopY, pBotY, "left", palette.ink);
+    }
+    if (ev.introParenEnd) {
+      const rx = Math.min(
+        evL.x + evL.width - 2,
+        evL.centerX + ls * (ev.dots > 0 ? 1.85 : 1.35)
+      );
+      drawIntroParen(ctx, rx, pTopY, pBotY, "right", palette.ink);
+    }
   }
 
   // Dynamic mark (mf, f, mp...)
@@ -1342,41 +1387,52 @@ export interface RenderOptions {
 }
 
 /**
- * Compute smooth playhead X inside a MeasureLayout — interpolating smoothly across
- * both notes AND Jianpu prolonging dashes / multi-zero whole rests!
+ * Compute smooth, constant-velocity playhead X inside a MeasureLayout — arriving dead-center
+ * on every notehead/digit and every Jianpu prolonging dash "-" at the exact millisecond each beat sounds!
  */
 export function computePlayheadXInMeasure(
   ml: MeasureLayout,
   quarterBeatInMeasure: number
 ): number {
-  const firstStaffKey = Object.keys(ml.eventsByStaff)[0];
-  const evs = firstStaffKey ? ml.eventsByStaff[firstStaffKey] : [];
+  const staffKeys = Object.keys(ml.eventsByStaff);
+  let evs: EventLayout[] = [];
+  for (const sk of staffKeys) {
+    const cand = ml.eventsByStaff[sk] ?? [];
+    if (cand.length > evs.length) {
+      evs = cand;
+    }
+  }
   if (!evs || evs.length === 0) {
     const frac = Math.max(0, Math.min(1, quarterBeatInMeasure / Math.max(0.1, ml.totalQuarterBeats)));
     return ml.contentStartX + frac * (ml.contentEndX - ml.contentStartX);
   }
 
+  const rightBarTarget = Math.max(
+    ml.contentEndX,
+    ml.x + ml.width - Math.max(3, (ml.x + ml.width - ml.contentEndX) * 0.35)
+  );
+
   for (let i = 0; i < evs.length; i++) {
     const ev = evs[i];
     const bEnd = ev.beatStart + ev.beatDuration;
-    if (quarterBeatInMeasure <= bEnd || i === evs.length - 1) {
+    if (quarterBeatInMeasure <= bEnd + 1e-5 || i === evs.length - 1) {
       const localFrac = Math.max(
         0,
         Math.min(1, (quarterBeatInMeasure - ev.beatStart) / Math.max(0.01, ev.beatDuration))
       );
-      if (ev.dashXs.length > 0) {
-        // Interpolate cleanly across sub-beat anchor points [centerX, dash1, dash2, ..., slotRight]
-        const pts = [ev.centerX, ...ev.dashXs, ev.x + ev.width];
-        const scaled = localFrac * (pts.length - 1);
-        const seg = Math.min(pts.length - 2, Math.floor(scaled));
-        const rem = scaled - seg;
-        return pts[seg] + rem * (pts[seg + 1] - pts[seg]);
-      }
-      const nextX = i + 1 < evs.length ? evs[i + 1].centerX : ev.x + ev.width;
-      return ev.centerX + localFrac * Math.max(4, nextX - ev.centerX);
+      const nextTargetX =
+        i + 1 < evs.length
+          ? Math.max(ev.centerX + 2, evs[i + 1].centerX)
+          : Math.max(ev.centerX + 4, rightBarTarget);
+      const pts = [ev.centerX, ...ev.dashXs, nextTargetX];
+      const segCount = pts.length - 1;
+      const scaled = localFrac * segCount;
+      const seg = Math.min(segCount - 1, Math.floor(scaled));
+      const rem = scaled - seg;
+      return pts[seg] + rem * (pts[seg + 1] - pts[seg]);
     }
   }
-  return ml.contentEndX;
+  return rightBarTarget;
 }
 
 /**
@@ -1797,8 +1853,13 @@ export function renderScoreFrame(
           ctx.restore();
         }
 
-        // Intro Parentheses "(" on left / ")" on right (just like "归来" reference!)
-        if (ml.introParenStart) {
+        // Measure-level Intro Parentheses "(" on left / ")" on right (deduplicated if first/last event already has one)
+        const primaryStaffKey = sys.staffRows[0]?.staffKey;
+        const primaryEvs = primaryStaffKey ? (ml.eventsByStaff[primaryStaffKey] ?? []) : [];
+        const firstHasParen = Boolean(primaryEvs[0]?.event.introParenStart);
+        const lastHasParen = Boolean(primaryEvs[primaryEvs.length - 1]?.event.introParenEnd);
+
+        if (ml.introParenStart && !firstHasParen) {
           drawIntroParen(
             ctx,
             ml.x + (isPureJianpu ? js * 0.22 : ls * 0.55),
@@ -1808,7 +1869,7 @@ export function renderScoreFrame(
             palette.ink
           );
         }
-        if (ml.introParenEnd) {
+        if (ml.introParenEnd && !lastHasParen) {
           drawIntroParen(
             ctx,
             ml.x + ml.width - (isPureJianpu ? js * 0.22 : ls * 0.55),
@@ -2200,6 +2261,7 @@ export interface CanvasHitResult {
   staffIndex: number;
   staffKey: string;
   eventId: string | null;
+  subBeatIndex: number;
   clickedPitch: Pitch;
   snappedY: number;
   snappedX: number;
@@ -2259,12 +2321,26 @@ export function hitTestScoreCanvas(
           }
         }
 
+        let subBeatIndex = 0;
+        if (hitEvent && hitEvent.dashXs.length > 0) {
+          const pts = [hitEvent.centerX, ...hitEvent.dashXs];
+          let minSubDist = Infinity;
+          pts.forEach((pxPt, sIdx) => {
+            const sd = Math.abs(x - pxPt);
+            if (sd < minSubDist) {
+              minSubDist = sd;
+              subBeatIndex = sIdx;
+            }
+          });
+        }
+
         return {
           measureIndex: ml.measureIndex,
           partId: bestRow.partId,
           staffIndex: bestRow.staffIndex,
           staffKey: bestRow.staffKey,
           eventId: hitEvent?.event.id ?? null,
+          subBeatIndex,
           clickedPitch,
           snappedY,
           snappedX: hitEvent ? hitEvent.centerX : x,

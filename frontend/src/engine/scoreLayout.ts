@@ -11,7 +11,9 @@ import type {
 import {
   eventBeats,
   keyAlterForStep,
+  measureEffectiveQuarterBeats,
   pitchToJianpu,
+  staffEventBeatsList,
   staffStepForPitch,
   type JianpuNote,
 } from "./musicTheory";
@@ -171,14 +173,16 @@ function computeEventVisualUnits(
 ): { totalUnits: number; subSlots: number } {
   const b = Math.max(0.125, eventBeats(ev));
 
+  const parenExtra = (ev.introParenStart ? 0.36 : 0) + (ev.introParenEnd ? 0.36 : 0);
+
   if (isPureJianpu) {
     // Whole-measure rest renders as beat zeros (e.g. "0  0  0  0" in 4/4)
-    if (ev.type === "rest" && ev.duration === "whole") {
-      const zeros = Math.max(2, Math.min(6, Math.round(mTotalBeats)));
-      return { totalUnits: zeros * 1.05, subSlots: zeros };
+    if (ev.type === "rest" && ev.duration === "whole" && (ev.dots ?? 0) === 0) {
+      const zeros = Math.max(1, Math.min(6, Math.round(mTotalBeats)));
+      return { totalUnits: zeros * 1.05 + parenExtra, subSlots: zeros };
     }
     const graceExtra = ev.graceNotes && ev.graceNotes.length > 0 ? ev.graceNotes.length * 0.42 : 0;
-    const accExtra = (hasAccidental ? 0.36 : 0) + graceExtra;
+    const accExtra = (hasAccidental ? 0.36 : 0) + graceExtra + parenExtra;
     if (ev.type === "note") {
       if (ev.duration === "whole") return { totalUnits: 3.9 + accExtra, subSlots: 4 };
       if (ev.duration === "half" && ev.dots === 1) return { totalUnits: 3.05 + accExtra, subSlots: 3 };
@@ -197,7 +201,12 @@ function computeEventVisualUnits(
 
   // Staff & Staff+Jianpu mode: classic engraving spacing (gentle sub-linear power curve)
   const graceExtra = ev.graceNotes && ev.graceNotes.length > 0 ? ev.graceNotes.length * 0.38 : 0;
-  const base = Math.pow(b, 0.58) * 1.18 + (hasAccidental ? 0.32 : 0) + (ev.dots > 0 ? 0.2 : 0) + graceExtra;
+  const base =
+    Math.pow(b, 0.58) * 1.18 +
+    (hasAccidental ? 0.32 : 0) +
+    (ev.dots > 0 ? 0.2 : 0) +
+    graceExtra +
+    parenExtra;
   const subSlots =
     ev.type === "note" && ev.duration === "whole"
       ? 4
@@ -535,8 +544,8 @@ export function computeScoreLayout(
       const weights = sysIndices.map((mIdx, localIdx) => {
         const m = score.measures[mIdx];
         const meta = effMeta[mIdx];
-        const mTotalB = meta.ts.beats * (4 / meta.ts.beatType);
-        let maxUnits = 3.2;
+        const mTotalB = measureEffectiveQuarterBeats(m, meta.ts);
+        let maxUnits = Math.min(3.2, Math.max(1.3, mTotalB * 0.92));
         for (const r of rowSpecs) {
           const evs = m.staves[r.staffKey]?.events ?? [];
           let sumU = 0;
@@ -597,7 +606,7 @@ export function computeScoreLayout(
 
         const mStartSec = mt?.startSec ?? 0;
         const mEndSec = mt?.endSec ?? 2;
-        const mTotalQ = mt?.totalQuarterBeats ?? 4;
+        const mTotalQ = mt?.totalQuarterBeats ?? measureEffectiveQuarterBeats(m, meta.ts);
 
         for (const row of staffRows) {
           const staffData = m.staves[row.staffKey];
@@ -608,7 +617,7 @@ export function computeScoreLayout(
           const groupSpan = meta.ts.beatType === 8 && meta.ts.beats % 3 === 0 ? 1.5 : 1.0;
 
           // Compute exact visual units + subtle inter-beat group breathing gap!
-          const durations = rawEvents.map((e) => Math.max(0.125, eventBeats(e)));
+          const durations = staffEventBeatsList(rawEvents, meta.ts);
           const beatStarts: number[] = [];
           let bAcc = 0;
           for (const d of durations) {
@@ -634,6 +643,11 @@ export function computeScoreLayout(
               if (curBucket !== prevBucket) {
                 preGap = isPureJianpu ? 0.24 : 0.14;
               }
+              if (ev.introParenStart || rawEvents[eIdx - 1]?.introParenEnd) {
+                preGap += isPureJianpu ? 0.22 : 0.16;
+              }
+            } else if (ev.introParenStart && !m.introParenStart) {
+              preGap += isPureJianpu ? 0.18 : 0.14;
             }
             return { ...u, preGap };
           });

@@ -38,6 +38,7 @@ export const QuickInputPad: React.FC = () => {
   const startPendingVolta = useStudioStore((s) => s.startPendingVolta);
   const cancelPendingVolta = useStudioStore((s) => s.cancelPendingVolta);
   const applyVoltaRange = useStudioStore((s) => s.applyVoltaRange);
+  const toggleEventIntroParen = useStudioStore((s) => s.toggleEventIntroParen);
 
   if (!project) return null;
 
@@ -254,6 +255,28 @@ export const QuickInputPad: React.FC = () => {
           title="波音 ~"
         >
           <Waves className="w-3.5 h-3.5" />
+        </button>
+        <button
+          onClick={() => toggleEventIntroParen("start")}
+          className={`px-1.5 py-1 rounded border text-[11px] font-mono font-bold transition ${
+            selectedEv?.introParenStart
+              ? "bg-blue-600/30 border-blue-500/60 text-blue-200"
+              : "bg-[#1b2235] border-[#2c3650] text-zinc-300 hover:bg-[#26304b]"
+          }`}
+          title="在当前选中音符前加前奏左括号 (（支持同一小节内任意音符位置）"
+        >
+          (
+        </button>
+        <button
+          onClick={() => toggleEventIntroParen("end")}
+          className={`px-1.5 py-1 rounded border text-[11px] font-mono font-bold transition ${
+            selectedEv?.introParenEnd
+              ? "bg-blue-600/30 border-blue-500/60 text-blue-200"
+              : "bg-[#1b2235] border-[#2c3650] text-zinc-300 hover:bg-[#26304b]"
+          }`}
+          title="在当前选中音符后加前奏右括号 )（支持同一小节内任意音符位置闭合）"
+        >
+          )
         </button>
         <button
           onClick={() => toggleMeasureRepeatStart(selection.measureIndex)}

@@ -49,6 +49,11 @@ export const App: React.FC = () => {
       }
 
       if (e.key === "Escape") {
+        if (state.tapSyncMode) {
+          e.preventDefault();
+          state.setTapSyncMode(false);
+          return;
+        }
         if (state.pendingVolta) {
           e.preventDefault();
           state.cancelPendingVolta();
@@ -82,6 +87,13 @@ export const App: React.FC = () => {
       }
 
       const key = e.key.toLowerCase();
+      if (key === "k" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (state.tapSyncMode) {
+          e.preventDefault();
+          state.tapMeasureSyncAnchor();
+          return;
+        }
+      }
       if (key === "v") {
         state.setToolMode("select");
       } else if (key === "n") {

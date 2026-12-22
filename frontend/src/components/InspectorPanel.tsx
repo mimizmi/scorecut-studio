@@ -102,6 +102,8 @@ export const InspectorPanel: React.FC = () => {
   const toggleMeasureCoda = useStudioStore((s) => s.toggleMeasureCoda);
   const setMeasureNavJump = useStudioStore((s) => s.setMeasureNavJump);
   const toggleIntroParen = useStudioStore((s) => s.toggleIntroParen);
+  const toggleEventIntroParen = useStudioStore((s) => s.toggleEventIntroParen);
+  const clearMeasureIntroParens = useStudioStore((s) => s.clearMeasureIntroParens);
   const transposeScope = useStudioStore((s) => s.transposeScope);
   const addPart = useStudioStore((s) => s.addPart);
   const removePart = useStudioStore((s) => s.removePart);
@@ -519,6 +521,35 @@ export const InspectorPanel: React.FC = () => {
                           </button>
                         );
                       })}
+                    </div>
+                  </div>
+
+                  {/* Event-Level Intro Parentheses (Intra-Measure Accurate Placement!) */}
+                  <div className="space-y-1">
+                    <label className="text-[10px] text-zinc-400">
+                      前奏括号 ()（精准加在当前音符前/后，支持同小节内闭合）
+                    </label>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        onClick={() => toggleEventIntroParen("start")}
+                        className={`py-1 rounded text-[10px] border transition ${
+                          selectedEvent.introParenStart
+                            ? "bg-blue-600/30 border-blue-400 text-blue-100 font-medium"
+                            : "bg-[#0f121a] border-[#262e42] text-zinc-400 hover:text-zinc-100"
+                        }`}
+                      >
+                        在此音符前加 (
+                      </button>
+                      <button
+                        onClick={() => toggleEventIntroParen("end")}
+                        className={`py-1 rounded text-[10px] border transition ${
+                          selectedEvent.introParenEnd
+                            ? "bg-blue-600/30 border-blue-400 text-blue-100 font-medium"
+                            : "bg-[#0f121a] border-[#262e42] text-zinc-400 hover:text-zinc-100"
+                        }`}
+                      >
+                        在此音符后加 )
+                      </button>
                     </div>
                   </div>
 
@@ -944,29 +975,72 @@ export const InspectorPanel: React.FC = () => {
 
             {/* Intro Parentheses & Segno/Coda/Jump Navigation */}
             <section className="space-y-2.5 bg-[#181c28] rounded-lg p-3 border border-[#252c3f]">
-              <h4 className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                前奏括号与曲式跳转
-              </h4>
+              <div className="flex items-center justify-between">
+                <h4 className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                  前奏括号与曲式跳转
+                </h4>
+                {(measure.introParenStart ||
+                  measure.introParenEnd ||
+                  Object.values(measure.staves).some((st) =>
+                    st.events.some((ev) => ev.introParenStart || ev.introParenEnd)
+                  )) && (
+                  <button
+                    onClick={() => clearMeasureIntroParens(mIdx)}
+                    className="text-[10px] text-rose-300 hover:text-rose-200"
+                  >
+                    清除本小节 ()
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-1">
+                <div className="text-[10px] text-zinc-400">
+                  音符级前奏括号（精准挂在当前选中音符前/后，可在一小节内任意位置闭合）
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    onClick={() => toggleEventIntroParen("start")}
+                    className={`py-1 rounded border text-[11px] transition ${
+                      selectedEvent?.introParenStart
+                        ? "bg-blue-600/30 border-blue-400 text-blue-100 font-medium"
+                        : "bg-[#0f121a] border-[#283044] text-zinc-200 hover:bg-[#1e2538]"
+                    }`}
+                  >
+                    当前音符前加 (
+                  </button>
+                  <button
+                    onClick={() => toggleEventIntroParen("end")}
+                    className={`py-1 rounded border text-[11px] transition ${
+                      selectedEvent?.introParenEnd
+                        ? "bg-blue-600/30 border-blue-400 text-blue-100 font-medium"
+                        : "bg-[#0f121a] border-[#283044] text-zinc-200 hover:bg-[#1e2538]"
+                    }`}
+                  >
+                    当前音符后加 )
+                  </button>
+                </div>
+              </div>
+
               <div className="grid grid-cols-2 gap-1.5">
                 <button
                   onClick={() => toggleIntroParen(mIdx, "start")}
-                  className={`py-1 rounded border text-[11px] ${
+                  className={`py-1 rounded border text-[10px] ${
                     measure.introParenStart
-                      ? "bg-blue-600/30 border-blue-400 text-blue-100"
-                      : "bg-[#0f121a] border-[#283044] text-zinc-300"
+                      ? "bg-blue-600/25 border-blue-400 text-blue-100"
+                      : "bg-[#0f121a] border-[#283044] text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  左括号 ( 前奏起
+                  整小节最左端 (
                 </button>
                 <button
                   onClick={() => toggleIntroParen(mIdx, "end")}
-                  className={`py-1 rounded border text-[11px] ${
+                  className={`py-1 rounded border text-[10px] ${
                     measure.introParenEnd
-                      ? "bg-blue-600/30 border-blue-400 text-blue-100"
-                      : "bg-[#0f121a] border-[#283044] text-zinc-300"
+                      ? "bg-blue-600/25 border-blue-400 text-blue-100"
+                      : "bg-[#0f121a] border-[#283044] text-zinc-400 hover:text-zinc-200"
                   }`}
                 >
-                  右括号 ) 前奏止
+                  整小节最右端 )
                 </button>
               </div>
               <div className="grid grid-cols-2 gap-1.5">

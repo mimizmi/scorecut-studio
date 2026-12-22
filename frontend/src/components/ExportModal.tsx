@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { CheckCircle2, Download, Film, Loader2, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Download, Film, Loader2, Magnet, X } from "lucide-react";
 import { api } from "../api/client";
-import { buildProjectTimeline, formatTimecode } from "../engine/timingEngine";
+import {
+  buildProjectTimeline,
+  diagnoseAudioScoreSync,
+  formatTimecode,
+} from "../engine/timingEngine";
 import { exportProjectVideo, type ExportProgress } from "../engine/videoExporter";
 import { useStudioStore } from "../store/useStudioStore";
 import type { ExportedVideoItem, VideoResolution } from "../types/project";
@@ -20,6 +24,8 @@ function formatBytes(n: number): string {
 export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
   const project = useStudioStore((s) => s.project);
   const updateVideoConfig = useStudioStore((s) => s.updateVideoConfig);
+  const syncTempoAndStartToTrack = useStudioStore((s) => s.syncTempoAndStartToTrack);
+  const autoAlignScoreToTrack = useStudioStore((s) => s.autoAlignScoreToTrack);
   const stopPlayback = useStudioStore((s) => s.stopPlayback);
   const showToast = useStudioStore((s) => s.showToast);
 
@@ -47,6 +53,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
   const vc = project.videoConfig;
   const estDur = Math.max(1, timeline.totalDurationSec + 0.5);
   const estFrames = Math.ceil(estDur * vc.fps);
+  const syncDiag = diagnoseAudioScoreSync(project, timeline);
 
   const handleStartExport = async () => {
     stopPlayback();
@@ -147,6 +154,54 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
               </select>
             </div>
           </div>
+
+          {/* Pre-Export Audio-Score Rhythm Sync Health Check */}
+          {syncDiag && (
+            <div
+              className={`p-3.5 rounded-lg border space-y-2 ${
+                syncDiag.needsSync
+                  ? "bg-amber-500/10 border-amber-500/40"
+                  : "bg-emerald-500/10 border-emerald-500/30"
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold">
+                  {syncDiag.needsSync ? (
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                  )}
+                  <span className={syncDiag.needsSync ? "text-amber-200" : "text-emerald-200"}>
+                    {syncDiag.needsSync ? "导出前音画节奏同步提醒" : "音画节奏已同步检查通过"}
+                  </span>
+                </div>
+                <span className="text-[11px] font-mono text-zinc-400">
+                  曲谱 ♩={syncDiag.scoreTempo} · 音轨 ♩={syncDiag.resolvedBpm}
+                </span>
+              </div>
+              <div className="text-[11px] text-zinc-300">
+                {syncDiag.reason}
+                {syncDiag.needsSync && " —— 建议先执行下方一键同步或回到底部「实听打拍 (K)」校准后再导出 MP4。"}
+              </div>
+              {syncDiag.needsSync && !exporting && (
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    onClick={() => syncTempoAndStartToTrack(syncDiag.track.id)}
+                    className="px-2.5 py-1 rounded bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-medium transition"
+                  >
+                    一键匹配音轨速度与起音点 (♩={syncDiag.resolvedBpm})
+                  </button>
+                  <button
+                    onClick={() => autoAlignScoreToTrack(syncDiag.track.id)}
+                    className="px-2.5 py-1 rounded bg-amber-500 hover:bg-amber-400 text-black text-[11px] font-semibold flex items-center gap-1 transition"
+                  >
+                    <Magnet className="w-3 h-3" />
+                    按实播曲式逐小节对齐拍点
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Audio Mix Options */}
           <div className="p-3.5 rounded-lg bg-[#10141e] border border-[#252c3f] space-y-2">

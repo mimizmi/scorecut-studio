@@ -72,7 +72,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
         <button
           onClick={onOpenProjects}
-          className="flex items-center gap-2 px-2.5 py-1.5 rounded-md bg-[#1a1f2d] hover:bg-[#22283a] border border-[#2a3145] text-xs text-zinc-200 transition max-w-[220px]"
+          className="flex items-center gap-2 px-2.5 py-1.5 rounded-md bg-[#1a1f2d] hover:bg-[#22283a] border border-[#2a3145] text-xs text-zinc-200 transition min-w-0 max-w-[220px]"
           title="切换或管理项目"
         >
           <FolderOpen className="w-3.5 h-3.5 text-blue-400 shrink-0" />

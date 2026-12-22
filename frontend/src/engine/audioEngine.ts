@@ -1,5 +1,5 @@
 import type { AudioTrack, Pitch, ProjectData } from "../types/project";
-import { eventBeats, pitchToHz } from "./musicTheory";
+import { pitchToHz, pitchToMidi, staffEventBeatsList } from "./musicTheory";
 import { buildProjectTimeline, type TimelineMap } from "./timingEngine";
 
 interface ScheduledNote {
@@ -153,18 +153,23 @@ class StudioAudioEngine {
     for (const part of project.score.parts) {
       if (part.muted) continue;
       const staves = part.clef === "grand" ? 2 : 1;
-      for (const mt of timeline.measureTimings) {
-        const measure = project.score.measures[mt.measureIndex];
-        if (!measure) continue;
+      for (let si = 0; si < staves; si++) {
+        const pan = staves === 2 ? (si === 0 ? 0.15 : -0.15) : 0;
+        // Track active tied pitches across consecutive events & measure boundaries so ties sustain smoothly without re-striking!
+        const openTies = new Map<number, { note: ScheduledNote; expectedNextSec: number }>();
 
-        for (let si = 0; si < staves; si++) {
+        for (const mt of timeline.measureTimings) {
+          const measure = project.score.measures[mt.measureIndex];
+          if (!measure) continue;
           const staffData = measure.staves[`${part.id}:${si}`];
-          if (!staffData) continue;
-          let qCursor = 0;
-          const pan = staves === 2 ? (si === 0 ? 0.15 : -0.15) : 0;
+          if (!staffData || staffData.events.length === 0) continue;
 
-          for (const ev of staffData.events) {
-            const eb = eventBeats(ev);
+          const ebList = staffEventBeatsList(staffData.events, mt.timeSignature);
+          let qCursor = 0;
+
+          for (let eIdx = 0; eIdx < staffData.events.length; eIdx++) {
+            const ev = staffData.events[eIdx];
+            const eb = ebList[eIdx] ?? 1;
             const evStart = mt.startSec + (qCursor / Math.max(0.1, mt.totalQuarterBeats)) * mt.durationSec;
             const evDur = (eb / Math.max(0.1, mt.totalQuarterBeats)) * mt.durationSec;
             qCursor += eb;
@@ -187,14 +192,34 @@ class StudioAudioEngine {
             if (ev.type === "note" && ev.pitches.length > 0) {
               const perGain = (0.18 * part.volume) / Math.sqrt(Math.max(1, ev.pitches.length));
               for (const p of ev.pitches) {
-                notes.push({
-                  startSec: evStart,
-                  durSec: Math.max(0.05, evDur * 0.94),
-                  hz: pitchToHz(p),
-                  gain: perGain,
-                  pan,
-                });
+                const midi = pitchToMidi(p);
+                const existingTie = openTies.get(midi);
+                if (existingTie && Math.abs(evStart - existingTie.expectedNextSec) < 0.045) {
+                  // Sustain tied note instead of re-striking!
+                  existingTie.note.durSec += evDur * 0.98;
+                  if (p.tiedToNext) {
+                    existingTie.expectedNextSec = evStart + evDur;
+                  } else {
+                    openTies.delete(midi);
+                  }
+                } else {
+                  const sched: ScheduledNote = {
+                    startSec: evStart,
+                    durSec: Math.max(0.05, evDur * (p.tiedToNext ? 1.0 : 0.94)),
+                    hz: pitchToHz(p),
+                    gain: perGain,
+                    pan,
+                  };
+                  notes.push(sched);
+                  if (p.tiedToNext) {
+                    openTies.set(midi, { note: sched, expectedNextSec: evStart + evDur });
+                  } else {
+                    openTies.delete(midi);
+                  }
+                }
               }
+            } else {
+              openTies.clear();
             }
           }
         }
@@ -216,13 +241,14 @@ class StudioAudioEngine {
       }
     }
 
-    // Metronome measure clicks
+    // Metronome measure clicks (matches actual effective beats in pickup / compound / full measures)
     if (project.metronomeEnabled) {
       for (const mt of timeline.measureTimings) {
-        const beats = Math.max(1, mt.timeSignature.beats);
+        const beatUnitQ = 4 / Math.max(1, mt.timeSignature.beatType);
+        const beats = Math.max(1, Math.round(mt.totalQuarterBeats / beatUnitQ));
         for (let b = 0; b < beats; b++) {
           clicks.push({
-            timeSec: mt.startSec + (b / beats) * mt.durationSec,
+            timeSec: mt.startSec + ((b * beatUnitQ) / Math.max(0.1, mt.totalQuarterBeats)) * mt.durationSec,
             accent: b === 0,
           });
         }
@@ -389,7 +415,12 @@ class StudioAudioEngine {
 
   getCurrentTimeSec(): number {
     if (!this.isPlaying || !this.ctx) return this.currentStartOffset;
-    return Math.max(0, Math.min(this.totalDurationSec, this.ctx.currentTime - this.ctxStartAt));
+    const rawElapsed = this.ctx.currentTime - this.ctxStartAt;
+    // Compensate subtle OS audio hardware output buffer latency (clamped <= 60ms) so visual cursor aligns acoustically
+    const ctxWithLat = this.ctx as AudioContext & { baseLatency?: number; outputLatency?: number };
+    const hwLat = Math.max(0, Math.min(0.06, (ctxWithLat.baseLatency ?? 0) + (ctxWithLat.outputLatency ?? 0)));
+    const adjusted = rawElapsed >= this.currentStartOffset + hwLat ? rawElapsed - hwLat : this.currentStartOffset;
+    return Math.max(0, Math.min(this.totalDurationSec, adjusted));
   }
 
   stop(): void {

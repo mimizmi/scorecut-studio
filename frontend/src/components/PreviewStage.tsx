@@ -59,7 +59,8 @@ export const PreviewStage: React.FC = () => {
   const applyVoltaEnding = useStudioStore((s) => s.applyVoltaEnding);
   const extendVoltaEnding = useStudioStore((s) => s.extendVoltaEnding);
   const clearVoltaEnding = useStudioStore((s) => s.clearVoltaEnding);
-  const toggleIntroParen = useStudioStore((s) => s.toggleIntroParen);
+  const toggleEventIntroParen = useStudioStore((s) => s.toggleEventIntroParen);
+  const clearMeasureIntroParens = useStudioStore((s) => s.clearMeasureIntroParens);
   const addGraceNoteToSelected = useStudioStore((s) => s.addGraceNoteToSelected);
   const addMeasure = useStudioStore((s) => s.addMeasure);
   const duplicateMeasure = useStudioStore((s) => s.duplicateMeasure);
@@ -370,6 +371,12 @@ export const PreviewStage: React.FC = () => {
   const totalPages = Math.max(1, layout.pages.length);
   const isPortrait = resSize.height > resSize.width;
   const ctxMeasure = ctxMenu ? project.score.measures[ctxMenu.hit.measureIndex] : null;
+  const ctxEvent =
+    ctxMenu && ctxMeasure && ctxMenu.hit.eventId
+      ? (ctxMeasure.staves[ctxMenu.hit.staffKey]?.events.find(
+          (e) => e.id === ctxMenu.hit.eventId
+        ) ?? null)
+      : null;
   const selMin = Math.min(
     selection.measureIndex,
     selection.endMeasureIndex ?? selection.measureIndex
@@ -828,27 +835,62 @@ export const PreviewStage: React.FC = () => {
           <div className="px-2 py-1 grid grid-cols-2 gap-1">
             <button
               onClick={() => {
-                toggleIntroParen(ctxMenu.hit.measureIndex, "start");
+                toggleEventIntroParen("start", {
+                  measureIndex: ctxMenu.hit.measureIndex,
+                  partId: ctxMenu.hit.partId,
+                  staffIndex: ctxMenu.hit.staffIndex,
+                  eventId: ctxMenu.hit.eventId,
+                  subBeatIndex: ctxMenu.hit.subBeatIndex,
+                });
                 setCtxMenu(null);
               }}
               className={`px-2 py-1 rounded text-[11px] ${
-                ctxMeasure.introParenStart ? "bg-blue-600/40 text-blue-200" : "bg-[#21283b] hover:bg-[#2a334b]"
+                (ctxEvent ? ctxEvent.introParenStart : ctxMeasure.introParenStart)
+                  ? "bg-blue-600/40 text-blue-200"
+                  : "bg-[#21283b] hover:bg-[#2a334b]"
               }`}
+              title="在当前点击的音符/休止符前添加前奏左括号 (（支持小节内任意位置）"
             >
-              前奏括号 (
+              {ctxEvent ? "此音符前加 (" : "前奏左括号 ("}
             </button>
             <button
               onClick={() => {
-                toggleIntroParen(ctxMenu.hit.measureIndex, "end");
+                toggleEventIntroParen("end", {
+                  measureIndex: ctxMenu.hit.measureIndex,
+                  partId: ctxMenu.hit.partId,
+                  staffIndex: ctxMenu.hit.staffIndex,
+                  eventId: ctxMenu.hit.eventId,
+                  subBeatIndex: ctxMenu.hit.subBeatIndex,
+                });
                 setCtxMenu(null);
               }}
               className={`px-2 py-1 rounded text-[11px] ${
-                ctxMeasure.introParenEnd ? "bg-blue-600/40 text-blue-200" : "bg-[#21283b] hover:bg-[#2a334b]"
+                (ctxEvent ? ctxEvent.introParenEnd : ctxMeasure.introParenEnd)
+                  ? "bg-blue-600/40 text-blue-200"
+                  : "bg-[#21283b] hover:bg-[#2a334b]"
               }`}
+              title="在当前点击的音符/休止符后添加前奏右括号 )（支持小节内任意位置，不再强制贴到小节末尾）"
             >
-              前奏括号 )
+              {ctxEvent ? "此音符后加 )" : "前奏右括号 )"}
             </button>
           </div>
+          {(ctxMeasure.introParenStart ||
+            ctxMeasure.introParenEnd ||
+            Object.values(ctxMeasure.staves).some((st) =>
+              st.events.some((ev) => ev.introParenStart || ev.introParenEnd)
+            )) && (
+            <div className="px-2 pb-1">
+              <button
+                onClick={() => {
+                  clearMeasureIntroParens(ctxMenu.hit.measureIndex);
+                  setCtxMenu(null);
+                }}
+                className="w-full px-2 py-0.5 rounded bg-[#21283b] hover:bg-rose-600/30 text-[10px] text-zinc-300"
+              >
+                清除本小节前奏括号 ()
+              </button>
+            </div>
+          )}
 
           {ctxMenu.hit.eventId && (
             <>

@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   AudioWaveform,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Crosshair,
+  Hand,
   Magnet,
   Maximize2,
   Music2,
@@ -21,7 +24,12 @@ import {
   Wand2,
 } from "lucide-react";
 import { api } from "../api/client";
-import { buildProjectTimeline, formatTimecode, locatePlayhead } from "../engine/timingEngine";
+import {
+  buildProjectTimeline,
+  diagnoseAudioScoreSync,
+  formatTimecode,
+  locatePlayhead,
+} from "../engine/timingEngine";
 import { useStudioStore } from "../store/useStudioStore";
 import type { AudioTrack } from "../types/project";
 
@@ -29,9 +37,15 @@ interface WaveformCanvasProps {
   track: AudioTrack;
   widthPx: number;
   heightPx: number;
+  measureMarkersInClipSec?: number[];
 }
 
-const WaveformCanvas: React.FC<WaveformCanvasProps> = ({ track, widthPx, heightPx }) => {
+const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
+  track,
+  widthPx,
+  heightPx,
+  measureMarkersInClipSec,
+}) => {
   const ref = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -89,7 +103,23 @@ const WaveformCanvas: React.FC<WaveformCanvasProps> = ({ track, widthPx, heightP
       ctx.lineTo(bx, h);
       ctx.stroke();
     }
-  }, [track, widthPx, heightPx]);
+    // Overlay score measure start guides (cyan dashed) so user can visually inspect audio-beat vs score-measure sync!
+    if (measureMarkersInClipSec && measureMarkersInClipSec.length > 0) {
+      ctx.save();
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.55)";
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([3, 3]);
+      for (const mSec of measureMarkersInClipSec) {
+        if (mSec < 0 || mSec > clipDur) continue;
+        const mx = (mSec / clipDur) * w;
+        ctx.beginPath();
+        ctx.moveTo(mx, 0);
+        ctx.lineTo(mx, h);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }, [track, widthPx, heightPx, measureMarkersInClipSec]);
 
   return <canvas ref={ref} className="w-full h-full block pointer-events-none" />;
 };
@@ -100,6 +130,8 @@ export const TimelineDock: React.FC = () => {
   const currentTimeSec = useStudioStore((s) => s.currentTimeSec);
   const loopEnabled = useStudioStore((s) => s.loopEnabled);
   const selection = useStudioStore((s) => s.selection);
+  const tapSyncMode = useStudioStore((s) => s.tapSyncMode);
+  const tapNextStepIndex = useStudioStore((s) => s.tapNextStepIndex);
 
   const togglePlay = useStudioStore((s) => s.togglePlay);
   const stopPlayback = useStudioStore((s) => s.stopPlayback);
@@ -107,11 +139,16 @@ export const TimelineDock: React.FC = () => {
   const setLoopEnabled = useStudioStore((s) => s.setLoopEnabled);
   const setSelection = useStudioStore((s) => s.setSelection);
   const updateMixerSettings = useStudioStore((s) => s.updateMixerSettings);
-  const updateMeasure = useStudioStore((s) => s.updateMeasure);
   const addAudioTrack = useStudioStore((s) => s.addAudioTrack);
   const updateAudioTrack = useStudioStore((s) => s.updateAudioTrack);
   const removeAudioTrack = useStudioStore((s) => s.removeAudioTrack);
+  const syncTempoAndStartToTrack = useStudioStore((s) => s.syncTempoAndStartToTrack);
   const autoAlignScoreToTrack = useStudioStore((s) => s.autoAlignScoreToTrack);
+  const setStepSyncAnchor = useStudioStore((s) => s.setStepSyncAnchor);
+  const nudgeAudioScoreSync = useStudioStore((s) => s.nudgeAudioScoreSync);
+  const setTapSyncMode = useStudioStore((s) => s.setTapSyncMode);
+  const setTapNextStepIndex = useStudioStore((s) => s.setTapNextStepIndex);
+  const tapMeasureSyncAnchor = useStudioStore((s) => s.tapMeasureSyncAnchor);
   const clearAllSyncAnchors = useStudioStore((s) => s.clearAllSyncAnchors);
   const replaceScore = useStudioStore((s) => s.replaceScore);
   const showToast = useStudioStore((s) => s.showToast);
@@ -239,9 +276,16 @@ export const TimelineDock: React.FC = () => {
 
   if (!project || !timeline || !loc) return null;
 
-  const anyAnchored = project.score.measures.some(
-    (m) => m.syncStartSec !== null && m.syncStartSec !== undefined
-  );
+  const stepAnchorKeys = Object.keys(project.score.stepSyncStartSecs ?? {});
+  const anyAnchored =
+    stepAnchorKeys.length > 0 ||
+    project.score.measures.some((m) => m.syncStartSec !== null && m.syncStartSec !== undefined);
+
+  const syncDiag = diagnoseAudioScoreSync(project, timeline, selection.trackId);
+  const tapTargetMt =
+    timeline.measureTimings[
+      Math.max(0, Math.min(Math.max(0, timeline.measureTimings.length - 1), tapNextStepIndex))
+    ] ?? null;
 
   const scrollTimelineByPage = (dir: -1 | 1) => {
     const el = scrollAreaRef.current;
@@ -400,10 +444,10 @@ export const TimelineDock: React.FC = () => {
     window.addEventListener("mouseup", onUp);
   };
 
-  // Drag measure left-edge sync anchor!
+  // Drag measure left-edge sync anchor (supports EVERY playback step including repeat passes!)
   const startMeasureAnchorDrag = (
     e: React.MouseEvent,
-    measureIndex: number,
+    stepIndex: number,
     initialMusicalStart: number
   ) => {
     e.stopPropagation();
@@ -411,7 +455,7 @@ export const TimelineDock: React.FC = () => {
     const onMove = (ev: MouseEvent) => {
       const deltaSec = (ev.clientX - startX) / pxPerSec;
       const nextSec = Math.max(0, Number((initialMusicalStart + deltaSec).toFixed(3)));
-      updateMeasure(measureIndex, { syncStartSec: nextSec });
+      setStepSyncAnchor(stepIndex, nextSec);
     };
     const onUp = () => {
       window.removeEventListener("mousemove", onMove);
@@ -485,7 +529,11 @@ export const TimelineDock: React.FC = () => {
   const scoreEndPct = Math.max(0, Math.min(100, (timeline.scoreEndSec / Math.max(0.1, totalSec)) * 100));
 
   return (
-    <section className="h-[268px] min-w-0 shrink-0 bg-[#12151e] border-t border-[#232938] flex flex-col select-none z-10">
+    <section
+      className={`${
+        project.audioTracks.length > 0 || tapSyncMode ? "h-[296px]" : "h-[268px]"
+      } min-w-0 shrink-0 bg-[#12151e] border-t border-[#232938] flex flex-col select-none z-10`}
+    >
       {/* Transport & Audio Controls Bar */}
       <div className="h-10 shrink-0 bg-[#161a25] border-b border-[#232938] px-3 flex items-center justify-between gap-2.5 overflow-x-auto whitespace-nowrap">
         <div className="flex items-center gap-2 shrink-0">
@@ -628,6 +676,180 @@ export const TimelineDock: React.FC = () => {
           </button>
         </div>
       </div>
+
+      {/* Audio-Score Rhythm Sync Diagnosis & Live Tap-Calibration Bar */}
+      {(project.audioTracks.length > 0 || tapSyncMode) && (
+        <div
+          className={`h-7 shrink-0 border-b px-2.5 flex items-center justify-between gap-2 overflow-x-auto whitespace-nowrap text-[11px] ${
+            tapSyncMode
+              ? "bg-amber-950/65 border-amber-500/40"
+              : syncDiag?.needsSync
+                ? "bg-amber-950/35 border-amber-500/30"
+                : "bg-[#121826] border-[#232938]"
+          }`}
+        >
+          {tapSyncMode && tapTargetMt ? (
+            <>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="px-1.5 py-0.5 rounded bg-amber-500 text-black font-bold text-[10px]">
+                  实听打拍校准中
+                </span>
+                <span className="text-amber-100">
+                  下一拍目标：
+                  <b className="text-amber-300 ml-1">
+                    第 {tapTargetMt.measureNumber} 小节
+                    {tapTargetMt.passNumber > 1 ? ` (第${tapTargetMt.passNumber}遍)` : ""}
+                  </b>
+                  <span className="text-zinc-400 font-mono ml-1.5">
+                    [步 {tapNextStepIndex + 1}/{timeline.measureTimings.length}]
+                  </span>
+                </span>
+                <div className="flex items-center gap-0.5">
+                  <button
+                    onClick={() => setTapNextStepIndex(tapNextStepIndex - 1)}
+                    disabled={tapNextStepIndex <= 0}
+                    className="px-1.5 py-0.5 rounded bg-[#1e2536] hover:bg-[#2a334a] text-zinc-300 text-[10px] disabled:opacity-30"
+                    title="退回上一步小节"
+                  >
+                    ← 上一小节
+                  </button>
+                  <button
+                    onClick={() => setTapNextStepIndex(tapNextStepIndex + 1)}
+                    disabled={tapNextStepIndex >= timeline.measureTimings.length - 1}
+                    className="px-1.5 py-0.5 rounded bg-[#1e2536] hover:bg-[#2a334a] text-zinc-300 text-[10px] disabled:opacity-30"
+                    title="跳过当前小节（未打拍的小节会自动按前后锚点平滑插值！）"
+                  >
+                    跳过 →
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                {!isPlaying && (
+                  <button
+                    onClick={() => void togglePlay()}
+                    className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-500 text-white text-[10px] font-semibold flex items-center gap-1"
+                  >
+                    <Play className="w-3 h-3" />
+                    开始放音跟拍
+                  </button>
+                )}
+                <button
+                  onClick={tapMeasureSyncAnchor}
+                  className="px-3 py-0.5 rounded bg-amber-400 hover:bg-amber-300 text-black font-bold text-[11px] flex items-center gap-1 shadow-sm active:scale-95 transition"
+                >
+                  <Hand className="w-3 h-3" />
+                  听到第 1 拍点此锁定 (快捷键 K)
+                </button>
+                <button
+                  onClick={() => setTapSyncMode(false)}
+                  className="px-2 py-0.5 rounded bg-black/40 hover:bg-black/60 border border-amber-400/40 text-amber-200 text-[10px]"
+                >
+                  完成退出 (Esc)
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center gap-2 shrink-0">
+                {syncDiag?.needsSync ? (
+                  <span className="flex items-center gap-1 text-amber-300 font-medium">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span>音画同步检测：{syncDiag.reason}</span>
+                  </span>
+                ) : (
+                  <span className="flex items-center gap-1 text-emerald-300 font-medium">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>音画同步：{syncDiag?.reason ?? "就绪"}</span>
+                  </span>
+                )}
+              </div>
+
+              {syncDiag && (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    onClick={() => syncTempoAndStartToTrack(syncDiag.track.id)}
+                    className="px-2 py-0.5 rounded bg-blue-600/85 hover:bg-blue-500 text-white text-[10px] font-medium transition"
+                    title="将曲谱 BPM 设为音轨实测速度，并将第 1 小节对齐到音频首个起音点"
+                  >
+                    匹配速度+起音 (♩={syncDiag.resolvedBpm})
+                  </button>
+                  <button
+                    onClick={() => autoAlignScoreToTrack(syncDiag.track.id)}
+                    className="px-2 py-0.5 rounded bg-amber-500/90 hover:bg-amber-400 text-black text-[10px] font-semibold flex items-center gap-1 transition"
+                    title="按展开后的真实演奏曲式（含反复与房子），将每个小节对齐到音频实测节拍网格"
+                  >
+                    <Magnet className="w-3 h-3" />
+                    全曲逐小节对齐
+                  </button>
+                  <div className="flex items-center gap-0.5 bg-[#0d1017] px-1 py-0.5 rounded border border-[#232938]">
+                    <button
+                      onClick={() => syncTempoAndStartToTrack(syncDiag.track.id, 0.5)}
+                      className="px-1 rounded hover:bg-[#232b3e] text-[10px] text-zinc-300"
+                      title="当前曲谱速度减半 (÷2)"
+                    >
+                      ÷2
+                    </button>
+                    <button
+                      onClick={() => syncTempoAndStartToTrack(syncDiag.track.id, 2)}
+                      className="px-1 rounded hover:bg-[#232b3e] text-[10px] text-zinc-300"
+                      title="当前曲谱速度加倍 (×2)"
+                    >
+                      ×2
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-0.5 bg-[#0d1017] px-1 py-0.5 rounded border border-[#232938]">
+                    <button
+                      onClick={() => nudgeAudioScoreSync(-0.05)}
+                      className="px-1 rounded hover:bg-[#232b3e] text-[10px] text-zinc-300"
+                      title="游标整体提前 50ms"
+                    >
+                      游标-50ms
+                    </button>
+                    <button
+                      onClick={() => nudgeAudioScoreSync(0.05)}
+                      className="px-1 rounded hover:bg-[#232b3e] text-[10px] text-zinc-300"
+                      title="游标整体推迟 50ms"
+                    >
+                      +50ms
+                    </button>
+                  </div>
+                  <button
+                    onClick={() => setTapSyncMode(true)}
+                    className="px-2 py-0.5 rounded bg-purple-600/30 hover:bg-purple-600/50 border border-purple-400/50 text-purple-200 text-[10px] font-medium flex items-center gap-1 transition"
+                    title="边播放音频边按 K 键手动打拍校准（最适合自由速度/气口延长的独奏曲！）"
+                  >
+                    <Hand className="w-2.5 h-2.5" />
+                    实听打拍 (K)
+                  </button>
+                  <button
+                    onClick={() =>
+                      updateMixerSettings({ metronomeEnabled: !project.metronomeEnabled })
+                    }
+                    className={`px-1.5 py-0.5 rounded border text-[10px] transition ${
+                      project.metronomeEnabled
+                        ? "bg-emerald-600/25 border-emerald-400/50 text-emerald-200"
+                        : "bg-[#1b2131] border-[#293247] text-zinc-300 hover:text-white"
+                    }`}
+                    title="开启节拍器咔哒声与原音频叠放试听，直观检验每个小节拍点与游标是否严丝合缝"
+                  >
+                    对拍试听
+                  </button>
+                  {anyAnchored && (
+                    <button
+                      onClick={clearAllSyncAnchors}
+                      className="px-1.5 py-0.5 rounded bg-[#1b2131] hover:bg-rose-500/20 text-rose-300 text-[10px]"
+                      title="清除全部同步锚点"
+                    >
+                      重置锚点
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       {/* Full-Song Mini-Map & Fast-Jump Navigation Bar (Solves jumping directly to any part of long tracks!) */}
       <div className="h-6 shrink-0 bg-[#10141e] border-b border-[#232938] flex items-stretch min-w-0">
@@ -975,16 +1197,14 @@ export const TimelineDock: React.FC = () => {
                               : "bg-[#1a2030] border-[#2b344a] text-zinc-300 hover:bg-[#22293d]"
                     }`}
                   >
-                    {/* Draggable Left Sync Anchor Handle (first pass only) */}
-                    {mt.passNumber === 1 && (
-                      <div
-                        onMouseDown={(e) =>
-                          startMeasureAnchorDrag(e, mt.measureIndex, mt.musicalStartSec)
-                        }
-                        className="absolute left-0 top-0 bottom-0 w-2 cursor-col-resize hover:bg-amber-400/70 z-10"
-                        title={`拖动调整第 ${mt.measureNumber} 小节音频同步起始时间`}
-                      />
-                    )}
+                    {/* Draggable Left Sync Anchor Handle (works on EVERY playback step including repeat passes!) */}
+                    <div
+                      onMouseDown={(e) =>
+                        startMeasureAnchorDrag(e, mt.stepIndex, mt.musicalStartSec)
+                      }
+                      className="absolute left-0 top-0 bottom-0 w-2 cursor-col-resize hover:bg-amber-400/70 z-10"
+                      title={`拖动微调第 ${mt.measureNumber} 小节${mt.passNumber > 1 ? `（第 ${mt.passNumber} 遍）` : ""}与音频的同步起始时间`}
+                    />
                     <span className="text-[10px] font-mono font-semibold truncate">
                       M{mt.measureNumber}
                       {mt.passNumber > 1 ? String.fromCharCode(0x2460 + Math.min(8, mt.passNumber - 1)) : ""}
@@ -999,7 +1219,7 @@ export const TimelineDock: React.FC = () => {
                         {mt.jumpFromEnd.startsWith("→") ? "→" : "↻"}
                       </span>
                     )}
-                    {mt.hasSyncAnchor && mt.passNumber === 1 && (
+                    {mt.hasSyncAnchor && (
                       <Pin className="w-2.5 h-2.5 text-amber-400 ml-1 shrink-0" />
                     )}
                   </div>
@@ -1015,6 +1235,11 @@ export const TimelineDock: React.FC = () => {
               const clipDur = Math.max(0.1, trimEnd - trimStart);
               const clipLeftPx = (timeline.countInSec + tr.offsetSec) * pxPerSec;
               const clipWidthPx = Math.max(24, clipDur * pxPerSec);
+
+              const clipStartTimelineSec = timeline.countInSec + tr.offsetSec;
+              const measureMarkersInClip = timeline.measureTimings.map(
+                (mt) => mt.startSec - clipStartTimelineSec
+              );
 
               return (
                 <div
@@ -1032,7 +1257,12 @@ export const TimelineDock: React.FC = () => {
                     }}
                     className="absolute top-1.5 bottom-1.5 rounded-md border overflow-hidden cursor-grab active:cursor-grabbing group"
                   >
-                    <WaveformCanvas track={tr} widthPx={clipWidthPx} heightPx={56} />
+                    <WaveformCanvas
+                      track={tr}
+                      widthPx={clipWidthPx}
+                      heightPx={56}
+                      measureMarkersInClipSec={measureMarkersInClip}
+                    />
 
                     {/* Top Clip Label + Auto-Analysis Badge */}
                     <div className="absolute top-1 left-2 right-2 flex items-center justify-between pointer-events-none">

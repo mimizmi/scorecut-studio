@@ -54,6 +54,8 @@ class ScoreEvent(BaseModel):
     dynamic: Optional[str] = None
     articulation: Optional[ArticulationType] = None
     slur: Optional[Literal["start", "end"]] = None
+    introParenStart: bool = False
+    introParenEnd: bool = False
     graceNotes: list[Pitch] = Field(default_factory=list)
     annotation: Optional[str] = None
 
@@ -106,6 +108,7 @@ class ScoreDocument(BaseModel):
     defaultKeySignature: int = Field(default=0, ge=-7, le=7)
     parts: list[Part] = Field(default_factory=list)
     measures: list[Measure] = Field(default_factory=list)
+    stepSyncStartSecs: dict[str, float] = Field(default_factory=dict)
 
 
 class AudioAnalysis(BaseModel):
@@ -117,6 +120,7 @@ class AudioAnalysis(BaseModel):
     detectedKey: str = "C major"
     detectedKeyFifths: int = 0
     duration: float = 0.0
+    firstOnsetSec: float = 0.0
 
 
 class AudioTrack(BaseModel):

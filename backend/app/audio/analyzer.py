@@ -100,8 +100,13 @@ def _estimate_key(freqs: np.ndarray, mag: np.ndarray) -> tuple[str, int]:
     return best_label, best_fifths
 
 
-def _dp_beat_track(onset_env: np.ndarray, fps: float, bpm: float) -> list[float]:
-    """Ellis (2007) dynamic programming beat tracker."""
+def _dp_beat_track(
+    onset_env: np.ndarray,
+    fps: float,
+    bpm: float,
+    first_onset_sec: float = 0.0,
+) -> list[float]:
+    """Ellis (2007) dynamic programming beat tracker anchored after leading silence."""
     n = len(onset_env)
     if n < 8:
         return []
@@ -150,9 +155,21 @@ def _dp_beat_track(onset_env: np.ndarray, fps: float, bpm: float) -> list[float]
         cur = int(backlink[cur])
     beats_idx.reverse()
 
-    # Fill leading beats if track starts well after t=0
-    while beats_idx and beats_idx[0] > period * 1.15:
-        beats_idx.insert(0, max(0, int(round(beats_idx[0] - period))))
+    # Fill leading beats back toward first_onset_sec (never extrapolate fake beats into opening silence!)
+    min_valid_idx = max(0, int(round(max(0.0, first_onset_sec - 0.06) * fps)))
+    while beats_idx and beats_idx[0] - period >= min_valid_idx:
+        beats_idx.insert(0, max(min_valid_idx, int(round(beats_idx[0] - period))))
+
+    beats_idx = [idx for idx in beats_idx if idx >= max(0, int(round((first_onset_sec - 0.08) * fps)))]
+    first_onset_idx = int(round(first_onset_sec * fps))
+    if not beats_idx and n > first_onset_idx:
+        beats_idx = [first_onset_idx]
+    elif beats_idx and beats_idx[0] - first_onset_idx > period * 0.62:
+        win_lo = max(0, first_onset_idx - 2)
+        win_hi = min(n, int(round(first_onset_idx + period * 0.45)) + 1)
+        if win_hi > win_lo:
+            local_pk = win_lo + int(np.argmax(local_score[win_lo:win_hi]))
+            beats_idx.insert(0, local_pk)
 
     return [round(idx / fps, 4) for idx in beats_idx]
 
@@ -173,6 +190,7 @@ def analyze_audio_file(filepath: Path, beats_per_measure: int = 4) -> AudioAnaly
             detectedKey="C major",
             detectedKeyFifths=0,
             duration=round(duration, 4),
+            firstOnsetSec=0.0,
         )
 
     nperseg = 1024
@@ -193,6 +211,16 @@ def analyze_audio_file(filepath: Path, beats_per_measure: int = 4) -> AudioAnaly
     if std > 1e-6:
         onset_env = onset_env / std
 
+    # Detect true first musical onset (ignoring opening digital silence / low tape hiss)
+    frame_energy = np.sqrt(np.mean(mag * mag, axis=0))
+    p95_e = float(np.percentile(frame_energy, 95)) if frame_energy.size else 0.0
+    first_onset_sec = 0.0
+    if p95_e > 1e-6:
+        e_thresh = p95_e * 0.085
+        active_frames = np.where((frame_energy >= e_thresh) | (onset_env >= 1.15))[0]
+        if active_frames.size > 0:
+            first_onset_sec = round(max(0.0, float(active_frames[0]) / fps), 4)
+
     # Autocorrelation BPM estimation (58..185 BPM)
     ac_full = signal.correlate(onset_env, onset_env, mode="full")[len(onset_env) - 1 :]
     min_bpm, max_bpm = 58.0, 185.0
@@ -209,7 +237,7 @@ def analyze_audio_file(filepath: Path, beats_per_measure: int = 4) -> AudioAnaly
         best_pos = int(np.argmax(weighted))
         bpm = round(float(bpms[best_pos]), 1)
 
-    beats = _dp_beat_track(onset_env, fps, bpm)
+    beats = _dp_beat_track(onset_env, fps, bpm, first_onset_sec=first_onset_sec)
 
     # Refine BPM from median inter-beat interval if enough beats
     if len(beats) >= 4:
@@ -218,16 +246,25 @@ def analyze_audio_file(filepath: Path, beats_per_measure: int = 4) -> AudioAnaly
         if 0.28 <= med_ibi <= 1.2:
             bpm = round(60.0 / med_ibi, 1)
 
-    # Estimate downbeats using low-frequency (bass/kick/chord-change) beat energy
+    # Estimate downbeats using low-frequency beat energy + transient strength + proximity to first onset
     low_mask = freqs <= 240.0
     low_energy = mag[low_mask, :].mean(axis=0) if np.any(low_mask) else flux
+    low_max = float(np.max(low_energy)) if low_energy.size else 1.0
+    low_norm = low_energy / max(1e-6, low_max)
+    onset_max = float(np.max(onset_env)) if onset_env.size else 1.0
+    onset_norm = onset_env / max(1e-6, onset_max)
+    combined_accent = 0.62 * low_norm + 0.38 * onset_norm
+
     bpm_div = max(1, beats_per_measure)
     best_phase = 0
     best_phase_score = -1.0
     for phase in range(min(bpm_div, max(1, len(beats)))):
-        idxs = [min(len(low_energy) - 1, int(round(b * fps))) for b in beats[phase::bpm_div]]
+        cand_beats = beats[phase::bpm_div]
+        idxs = [min(len(combined_accent) - 1, int(round(b * fps))) for b in cand_beats]
         if idxs:
-            sc = float(np.mean(low_energy[idxs]))
+            sc = float(np.mean(combined_accent[idxs]))
+            if phase == 0:
+                sc *= 1.12
             if sc > best_phase_score:
                 best_phase_score = sc
                 best_phase = phase
@@ -248,6 +285,7 @@ def analyze_audio_file(filepath: Path, beats_per_measure: int = 4) -> AudioAnaly
         detectedKey=detected_key,
         detectedKeyFifths=detected_fifths,
         duration=round(duration, 4),
+        firstOnsetSec=first_onset_sec,
     )
 
 

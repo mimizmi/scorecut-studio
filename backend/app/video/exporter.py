@@ -84,7 +84,7 @@ class VideoExportSession:
             idx = next_idx
             next_idx += 1
 
-            filters: list[str] = []
+            filters: list[str] = ["aformat=sample_rates=44100:channel_layouts=stereo"]
             t_start = max(0.0, track.trimStartSec)
             t_end = track.trimEndSec if track.trimEndSec > t_start else 0.0
             if t_start > 0.0 or t_end > 0.0:
@@ -99,15 +99,14 @@ class VideoExportSession:
             if delay_sec < 0.0:
                 filters.append(f"atrim=start={abs(delay_sec):.4f}")
                 filters.append("asetpts=PTS-STARTPTS")
-            elif delay_sec > 0.001:
+            elif delay_sec > 0.0005:
                 delay_ms = int(round(delay_sec * 1000.0))
-                filters.append(f"adelay={delay_ms}|{delay_ms}")
+                filters.append(f"adelay={delay_ms}:all=1")
 
             # Stereo pan + volume
             pan = max(-1.0, min(1.0, track.pan))
             l_gain = max(0.0, min(2.0, track.volume * (1.0 - max(0.0, pan))))
             r_gain = max(0.0, min(2.0, track.volume * (1.0 - max(0.0, -pan))))
-            filters.append("aformat=sample_rates=44100:channel_layouts=stereo")
             filters.append(f"pan=stereo|c0={l_gain:.4f}*c0|c1={r_gain:.4f}*c1")
 
             audio_inputs.append((idx, ",".join(filters)))

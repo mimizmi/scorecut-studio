@@ -46,6 +46,8 @@ export interface ScoreEvent {
   dynamic?: string | null;
   articulation?: ArticulationType | null;
   slur?: "start" | "end" | null;
+  introParenStart?: boolean;
+  introParenEnd?: boolean;
   graceNotes?: Pitch[];
   annotation?: string | null;
 }
@@ -98,6 +100,7 @@ export interface ScoreDocument {
   defaultKeySignature: number;
   parts: Part[];
   measures: Measure[];
+  stepSyncStartSecs?: Record<string, number>;
 }
 
 export interface AudioAnalysis {
@@ -109,6 +112,7 @@ export interface AudioAnalysis {
   detectedKey: string;
   detectedKeyFifths: number;
   duration: number;
+  firstOnsetSec?: number;
 }
 
 export interface AudioTrack {

@@ -19,9 +19,48 @@ DURATION_BEATS = {
 }
 
 
+def _pitch_to_midi(p: Pitch) -> int:
+    return max(12, min(120, (p.octave + 1) * 12 + STEP_TO_SEMITONE[p.step] + p.alter))
+
+
 def _pitch_to_hz(p: Pitch) -> float:
-    midi = (p.octave + 1) * 12 + STEP_TO_SEMITONE[p.step] + p.alter
+    midi = _pitch_to_midi(p)
     return 440.0 * (2.0 ** ((midi - 69) / 12.0))
+
+
+def _event_beats(ev) -> float:
+    eb = DURATION_BEATS.get(ev.duration, 1.0)
+    if ev.dots == 1:
+        eb *= 1.5
+    elif ev.dots == 2:
+        eb *= 1.75
+    if ev.tuplet and ev.tuplet.actual > 0:
+        eb *= ev.tuplet.normal / max(1, ev.tuplet.actual)
+    return max(0.125, eb)
+
+
+def _staff_event_beats_list(events, ts: TimeSignature) -> list[float]:
+    cap = max(0.25, ts.beats * (4.0 / max(1, ts.beatType)))
+    if (
+        len(events) == 1
+        and events[0].type == "rest"
+        and events[0].duration == "whole"
+        and getattr(events[0], "dots", 0) == 0
+    ):
+        return [cap]
+    return [_event_beats(e) for e in events]
+
+
+def _measure_effective_qbeats(measure, ts: TimeSignature) -> float:
+    cap = max(0.25, ts.beats * (4.0 / max(1, ts.beatType)))
+    max_b = 0.0
+    for st in measure.staves.values():
+        if not st or not st.events:
+            continue
+        s = sum(_staff_event_beats_list(st.events, ts))
+        if s > max_b:
+            max_b = s
+    return max_b if max_b > 0.01 else cap
 
 
 def _has_repeat_start(m) -> bool:
@@ -177,10 +216,10 @@ def expand_playback_sequence(score: ScoreDocument) -> list[int]:
 def compute_measure_timings(
     score: ScoreDocument,
     count_in_measures: int = 0,
-) -> tuple[list[tuple[int, float, float, int, float]], float]:
+) -> tuple[list[tuple[int, float, float, int, float, float]], float]:
     """
-    Compute exact expanded (measureIdx, startSec, endSec, beatsPerMeasure, beatType)
-    for every playback step, matching the frontend timingEngine.ts algorithm identically!
+    Compute exact expanded (measureIdx, startSec, endSec, beatsPerMeasure, beatType, effectiveQBeats)
+    for every playback step, matching frontend timingEngine.ts bit-for-bit!
     """
     n = len(score.measures)
     if n == 0:
@@ -189,14 +228,18 @@ def compute_measure_timings(
     cur_tempo = score.defaultTempo
     cur_ts = score.defaultTimeSignature
     canon_durs: list[float] = []
+    canon_beats: list[float] = []
     canon_ts: list[TimeSignature] = []
+    canon_tempo: list[float] = []
     for m in score.measures:
         if m.tempo is not None:
             cur_tempo = m.tempo
         if m.timeSignature is not None:
             cur_ts = m.timeSignature
         canon_ts.append(cur_ts)
-        m_beats = cur_ts.beats * (4.0 / cur_ts.beatType)
+        canon_tempo.append(cur_tempo)
+        m_beats = _measure_effective_qbeats(m, cur_ts)
+        canon_beats.append(m_beats)
         canon_durs.append(m_beats * (60.0 / cur_tempo))
 
     seq = expand_playback_sequence(score)
@@ -204,17 +247,31 @@ def compute_measure_timings(
     if s_count == 0:
         return [], 0.0
 
-    count_in_sec = max(0, count_in_measures) * canon_durs[seq[0]]
+    first_m_idx = seq[0]
+    first_ts = canon_ts[first_m_idx]
+    first_full_dur = (first_ts.beats * (4.0 / max(1, first_ts.beatType))) * (60.0 / max(20.0, canon_tempo[first_m_idx]))
+    count_in_sec = max(0, count_in_measures) * first_full_dur
 
+    step_sync_map = getattr(score, "stepSyncStartSecs", None) or {}
     seen_anchor: set[int] = set()
     anchors: list[tuple[int, float]] = []
     step_durs: list[float] = []
+    prev_anchor_sec = -1.0
+
     for s_idx, m_idx in enumerate(seq):
         step_durs.append(canon_durs[m_idx])
         m = score.measures[m_idx]
-        if m_idx not in seen_anchor and m.syncStartSec is not None:
+        key = str(s_idx)
+        if key in step_sync_map and step_sync_map[key] is not None:
+            safe_sec = max(prev_anchor_sec + 0.05, max(0.0, float(step_sync_map[key])))
+            anchors.append((s_idx, safe_sec))
+            prev_anchor_sec = safe_sec
             seen_anchor.add(m_idx)
-            anchors.append((s_idx, max(0.0, m.syncStartSec)))
+        elif m_idx not in seen_anchor and m.syncStartSec is not None:
+            seen_anchor.add(m_idx)
+            safe_sec = max(prev_anchor_sec + 0.05, max(0.0, float(m.syncStartSec)))
+            anchors.append((s_idx, safe_sec))
+            prev_anchor_sec = safe_sec
 
     starts = [0.0] * (s_count + 1)
     if not anchors:
@@ -224,10 +281,24 @@ def compute_measure_timings(
             t += step_durs[i]
         starts[s_count] = t
     else:
+        lead_scale = 1.0
+        tail_scale = 1.0
+        if len(anchors) >= 2:
+            i0, t0 = anchors[0]
+            i1, t1 = anchors[1]
+            lead_nom = sum(step_durs[i0:i1])
+            if lead_nom > 0.01:
+                lead_scale = max(0.25, min(4.0, (t1 - t0) / lead_nom))
+            il0, tl0 = anchors[-2]
+            il1, tl1 = anchors[-1]
+            tail_nom = sum(step_durs[il0:il1])
+            if tail_nom > 0.01:
+                tail_scale = max(0.25, min(4.0, (tl1 - tl0) / tail_nom))
+
         first_idx, first_t = anchors[0]
         starts[first_idx] = first_t
         for i in range(first_idx - 1, -1, -1):
-            starts[i] = max(0.0, starts[i + 1] - step_durs[i])
+            starts[i] = max(0.0, starts[i + 1] - step_durs[i] * lead_scale)
         for a_i in range(len(anchors) - 1):
             i0, t0 = anchors[a_i]
             i1, t1 = anchors[a_i + 1]
@@ -241,13 +312,13 @@ def compute_measure_timings(
         last_idx, last_t = anchors[-1]
         starts[last_idx] = last_t
         for i in range(last_idx, s_count):
-            starts[i + 1] = starts[i] + step_durs[i]
+            starts[i + 1] = starts[i] + step_durs[i] * tail_scale
 
-    result: list[tuple[int, float, float, int, float]] = []
+    result: list[tuple[int, float, float, int, float, float]] = []
     for s_idx, m_idx in enumerate(seq):
         s = starts[s_idx] + count_in_sec
         e = max(s + 0.05, starts[s_idx + 1] + count_in_sec)
-        result.append((m_idx, s, e, canon_ts[m_idx].beats, float(canon_ts[m_idx].beatType)))
+        result.append((m_idx, s, e, canon_ts[m_idx].beats, float(canon_ts[m_idx].beatType), canon_beats[m_idx]))
     return result, count_in_sec
 
 
@@ -326,58 +397,69 @@ def render_score_and_metronome_wavs(
             if part.muted:
                 continue
             staves = 2 if part.clef == "grand" else 1
-            for m_idx, m_start, m_end, beats_num, beat_type in timings:
-                measure = project.score.measures[m_idx]
-                m_total_qbeats = beats_num * (4.0 / beat_type)
-                m_dur = max(0.05, m_end - m_start)
+            for si in range(staves):
+                pan = 0.14 if (staves == 2 and si == 0) else (-0.14 if (staves == 2 and si == 1) else 0.0)
+                l_gain = math.sqrt(0.5 * (1.0 - pan)) * part.volume
+                r_gain = math.sqrt(0.5 * (1.0 + pan)) * part.volume
 
-                for si in range(staves):
+                # Merge tied notes across events/barlines so ties sustain naturally without re-striking
+                scheduled_notes: list[list] = []  # [start_sec, dur_sec, hz, vel]
+                open_ties: dict[int, list] = {}  # midi -> [note_entry, expected_next_sec]
+
+                for m_idx, m_start, m_end, beats_num, beat_type, eff_qbeats in timings:
+                    measure = project.score.measures[m_idx]
+                    m_total_qbeats = max(0.1, eff_qbeats)
+                    m_dur = max(0.05, m_end - m_start)
                     sdata = measure.staves.get(f"{part.id}:{si}")
-                    if not sdata:
+                    if not sdata or not sdata.events:
                         continue
+
+                    ts_obj = TimeSignature(beats=beats_num, beatType=max(1, int(round(beat_type))))
+                    eb_list = _staff_event_beats_list(sdata.events, ts_obj)
                     q_cursor = 0.0
-                    pan = 0.14 if (staves == 2 and si == 0) else (-0.14 if (staves == 2 and si == 1) else 0.0)
-                    l_gain = math.sqrt(0.5 * (1.0 - pan)) * part.volume
-                    r_gain = math.sqrt(0.5 * (1.0 + pan)) * part.volume
 
-                    for ev in sdata.events:
-                        eb = DURATION_BEATS.get(ev.duration, 1.0)
-                        if ev.dots == 1:
-                            eb *= 1.5
-                        elif ev.dots == 2:
-                            eb *= 1.75
-                        if ev.tuplet:
-                            eb *= ev.tuplet.normal / max(1, ev.tuplet.actual)
-
-                        ev_start = m_start + (q_cursor / max(0.1, m_total_qbeats)) * m_dur
-                        ev_dur = (eb / max(0.1, m_total_qbeats)) * m_dur
+                    for e_idx, ev in enumerate(sdata.events):
+                        eb = eb_list[e_idx] if e_idx < len(eb_list) else 1.0
+                        ev_start = m_start + (q_cursor / m_total_qbeats) * m_dur
+                        ev_dur = (eb / m_total_qbeats) * m_dur
                         q_cursor += eb
 
-                        # Synthesize crisp grace notes immediately before main note
                         grace_list = getattr(ev, "graceNotes", None) or []
                         if grace_list and ev.type == "note":
                             g_step = min(0.085, ev_dur * 0.22 / max(1, len(grace_list)))
                             for g_i, gp in enumerate(grace_list):
                                 g_start = max(0.0, ev_start - (len(grace_list) - g_i) * g_step)
-                                g_samp = int(round(g_start * sr))
-                                g_sig = _synth_piano_note(_pitch_to_hz(gp), g_step * 0.9, sr, vel=0.14)
-                                g_end = min(n_samples, g_samp + len(g_sig))
-                                if 0 <= g_samp < n_samples and g_end > g_samp:
-                                    seg = g_sig[: g_end - g_samp]
-                                    left[g_samp:g_end] += seg * l_gain
-                                    right[g_samp:g_end] += seg * r_gain
+                                scheduled_notes.append([g_start, g_step * 0.9, _pitch_to_hz(gp), 0.14])
 
                         if ev.type == "note" and ev.pitches:
-                            st_samp = int(round(ev_start * sr))
                             per_vel = 0.24 / math.sqrt(max(1, len(ev.pitches)))
                             for p in ev.pitches:
-                                hz = _pitch_to_hz(p)
-                                note_sig = _synth_piano_note(hz, max(0.06, ev_dur * 0.96), sr, vel=per_vel)
-                                end_samp = min(n_samples, st_samp + len(note_sig))
-                                if st_samp < n_samples and end_samp > st_samp:
-                                    seg = note_sig[: end_samp - st_samp]
-                                    left[st_samp:end_samp] += seg * l_gain
-                                    right[st_samp:end_samp] += seg * r_gain
+                                midi = _pitch_to_midi(p)
+                                tie_entry = open_ties.get(midi)
+                                if tie_entry is not None and abs(ev_start - tie_entry[1]) < 0.045:
+                                    tie_entry[0][1] += ev_dur * 0.98
+                                    if p.tiedToNext:
+                                        tie_entry[1] = ev_start + ev_dur
+                                    else:
+                                        open_ties.pop(midi, None)
+                                else:
+                                    entry = [ev_start, max(0.06, ev_dur * (1.0 if p.tiedToNext else 0.96)), _pitch_to_hz(p), per_vel]
+                                    scheduled_notes.append(entry)
+                                    if p.tiedToNext:
+                                        open_ties[midi] = [entry, ev_start + ev_dur]
+                                    else:
+                                        open_ties.pop(midi, None)
+                        else:
+                            open_ties.clear()
+
+                for st_sec, d_sec, hz, vel in scheduled_notes:
+                    st_samp = int(round(st_sec * sr))
+                    note_sig = _synth_piano_note(hz, max(0.06, d_sec), sr, vel=vel)
+                    end_samp = min(n_samples, st_samp + len(note_sig))
+                    if 0 <= st_samp < n_samples and end_samp > st_samp:
+                        seg = note_sig[: end_samp - st_samp]
+                        left[st_samp:end_samp] += seg * l_gain
+                        right[st_samp:end_samp] += seg * r_gain
 
         score_wav = out_dir / "score_synth.wav"
         _write_stereo_wav(score_wav, left, right, sr=sr)
@@ -406,10 +488,15 @@ def render_score_and_metronome_wavs(
 
         # Song measure clicks if metronome is included
         if include_metronome:
-            for _, m_start, m_end, beats_num, _ in timings:
+            for _, m_start, m_end, _, beat_type, eff_qbeats in timings:
                 m_dur = m_end - m_start
-                for b in range(beats_num):
-                    _add_click(m_start + (b / beats_num) * m_dur, accent=(b == 0))
+                beat_unit_q = 4.0 / max(1.0, beat_type)
+                eff_beats_count = max(1, int(round(eff_qbeats / beat_unit_q)))
+                for b in range(eff_beats_count):
+                    _add_click(
+                        m_start + ((b * beat_unit_q) / max(0.1, eff_qbeats)) * m_dur,
+                        accent=(b == 0),
+                    )
 
         metro_wav = out_dir / "metronome.wav"
         _write_stereo_wav(metro_wav, buf, buf, sr=sr)

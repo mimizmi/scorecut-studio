@@ -6,13 +6,21 @@ import {
   FIFTHS_TO_TONIC_PC,
   getEffectiveMeasureMeta,
   measureCapacityBeats,
+  measureEffectiveQuarterBeats,
   midiToPitch,
   splitBeatsToRests,
   transposePitch,
   uid,
 } from "../engine/musicTheory";
 import type { CanvasHitResult } from "../engine/scoreRenderer";
-import { buildProjectTimeline, resolveVoltaSpans } from "../engine/timingEngine";
+import {
+  buildProjectTimeline,
+  diagnoseAudioScoreSync,
+  expandPlaybackSequence,
+  locatePlayhead,
+  resolveBestAudioBpm,
+  resolveVoltaSpans,
+} from "../engine/timingEngine";
 import type {
   AudioTrack,
   ClefType,
@@ -68,6 +76,8 @@ interface StudioState {
   activeAccidental: -1 | 0 | 1;
   selection: SelectionState;
   pendingVolta: PendingVoltaState | null;
+  tapSyncMode: boolean;
+  tapNextStepIndex: number;
 
   // Actions
   showToast: (message: string, type?: ToastState["type"]) => void;
@@ -156,6 +166,17 @@ interface StudioState {
   toggleMeasureCoda: (index: number) => void;
   setMeasureNavJump: (index: number, jump: NavJumpType | null) => void;
   toggleIntroParen: (index: number, side: "start" | "end") => void;
+  toggleEventIntroParen: (
+    side: "start" | "end",
+    target?: {
+      measureIndex: number;
+      partId?: string;
+      staffIndex?: number;
+      eventId?: string | null;
+      subBeatIndex?: number;
+    }
+  ) => void;
+  clearMeasureIntroParens: (index: number) => void;
 
   addMeasure: (afterIndex?: number) => void;
   duplicateMeasure: (index: number) => void;
@@ -167,11 +188,17 @@ interface StudioState {
   removePart: (partId: string) => void;
   updatePart: (partId: string, patch: { name?: string; volume?: number; muted?: boolean; instrument?: InstrumentType }) => void;
 
-  // Audio tracks
+  // Audio tracks & Score-Audio Rhythm Calibration
   addAudioTrack: (track: AudioTrack) => void;
   updateAudioTrack: (trackId: string, patch: Partial<AudioTrack>) => void;
   removeAudioTrack: (trackId: string) => void;
+  syncTempoAndStartToTrack: (trackId: string, tempoFactor?: 0.5 | 1 | 2) => void;
   autoAlignScoreToTrack: (trackId: string) => void;
+  setStepSyncAnchor: (stepIndex: number, musicalStartSec: number | null) => void;
+  nudgeAudioScoreSync: (deltaSec: number) => void;
+  setTapSyncMode: (enabled: boolean, startFromStep?: number) => void;
+  setTapNextStepIndex: (stepIndex: number) => void;
+  tapMeasureSyncAnchor: () => void;
   clearAllSyncAnchors: () => void;
 }
 
@@ -224,6 +251,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
     activeDots: 0,
     activeAccidental: 0,
     pendingVolta: null,
+    tapSyncMode: false,
+    tapNextStepIndex: 0,
     selection: {
       measureIndex: 0,
       endMeasureIndex: null,
@@ -1082,6 +1111,19 @@ export const useStudioStore = create<StudioState>((set, get) => {
       });
       void audioEngine.preloadTrack(track);
       set((s) => ({ selection: { ...s.selection, trackId: track.id } }));
+
+      // Automatically diagnose whether the imported audio's tempo/onset differs from score!
+      const updated = get().project;
+      if (updated) {
+        const tl = buildProjectTimeline(updated);
+        const diag = diagnoseAudioScoreSync(updated, tl, track.id);
+        if (diag && diag.needsSync) {
+          get().showToast(
+            `已导入「${track.name}」· 检测到${diag.reason}，可在底部同步校准栏一键对齐！`,
+            "info"
+          );
+        }
+      }
     },
 
     updateAudioTrack: (trackId, patch) => {
@@ -1105,6 +1147,51 @@ export const useStudioStore = create<StudioState>((set, get) => {
       }));
     },
 
+    syncTempoAndStartToTrack: (trackId, tempoFactor) => {
+      const proj = get().project;
+      if (!proj) return;
+      const track = proj.audioTracks.find((t) => t.id === trackId);
+      if (!track || !track.analysis) {
+        get().showToast("请先对该音轨执行节拍自动识别", "info");
+        return;
+      }
+      const analysis = track.analysis;
+      const wasPlaying = get().isPlaying;
+      let appliedTempo = proj.score.defaultTempo;
+      let firstEntry = 0;
+
+      mutateProject((d) => {
+        if (tempoFactor !== undefined) {
+          const base = tempoFactor === 1 ? resolveBestAudioBpm(analysis.bpm, d.score.defaultTempo).bpm : d.score.defaultTempo * tempoFactor;
+          appliedTempo = Math.max(24, Math.min(280, Math.round(base * 10) / 10));
+        } else {
+          appliedTempo = resolveBestAudioBpm(analysis.bpm, d.score.defaultTempo).bpm;
+        }
+        d.score.defaultTempo = appliedTempo;
+        d.score.measures.forEach((m) => {
+          m.syncStartSec = null;
+        });
+
+        const rawFirst = analysis.firstOnsetSec ?? analysis.downbeats[0] ?? analysis.beats[0] ?? 0;
+        firstEntry = Math.max(0, Number((track.offsetSec + Math.max(0, rawFirst - track.trimStartSec)).toFixed(3)));
+        d.score.stepSyncStartSecs = firstEntry > 0.04 ? { "0": firstEntry } : {};
+      });
+
+      if (wasPlaying) {
+        const nextProj = get().project;
+        if (nextProj) {
+          void audioEngine.start(nextProj, get().currentTimeSec, get().loopEnabled, () => {
+            set({ isPlaying: false });
+          });
+        }
+      }
+
+      get().showToast(
+        `已匹配音轨速度 ♩=${appliedTempo}${firstEntry > 0.04 ? `，并将第 1 小节对齐至起音点 ${firstEntry.toFixed(2)}s` : ""}`,
+        "success"
+      );
+    },
+
     autoAlignScoreToTrack: (trackId) => {
       const proj = get().project;
       if (!proj) return;
@@ -1114,37 +1201,236 @@ export const useStudioStore = create<StudioState>((set, get) => {
         return;
       }
       const analysis = track.analysis;
+      const wasPlaying = get().isPlaying;
+      let lockedCount = 0;
+      let resolvedBpm = analysis.bpm;
+
       mutateProject((d) => {
-        if (analysis.bpm >= 40 && analysis.bpm <= 240) {
-          d.score.defaultTempo = Math.round(analysis.bpm * 10) / 10;
+        const resolved = resolveBestAudioBpm(analysis.bpm, d.score.defaultTempo);
+        resolvedBpm = resolved.bpm;
+        if (resolvedBpm >= 28 && resolvedBpm <= 260) {
+          d.score.defaultTempo = resolvedBpm;
         }
-        const downbeats = analysis.downbeats.length > 0 ? analysis.downbeats : analysis.beats;
-        if (downbeats.length > 0) {
-          const offset = track.offsetSec - track.trimStartSec;
-          d.score.measures.forEach((m, idx) => {
-            if (idx < downbeats.length) {
-              m.syncStartSec = Math.max(0, Number((downbeats[idx] + offset).toFixed(3)));
-            } else {
-              m.syncStartSec = null;
-            }
+
+        // Expand actual chronological playback steps (including ||: :|| repeats, 1st/2nd endings, D.S./Coda!)
+        const { steps } = expandPlaybackSequence(d.score);
+        if (steps.length === 0) return;
+
+        // Precompute effective quarter-beats for each canonical measure
+        let curTs = d.score.defaultTimeSignature;
+        const canonQBeats: number[] = [];
+        for (const m of d.score.measures) {
+          if (m.timeSignature) curTs = m.timeSignature;
+          canonQBeats.push(measureEffectiveQuarterBeats(m, curTs));
+          m.syncStartSec = null;
+        }
+
+        const firstOnset = analysis.firstOnsetSec ?? analysis.downbeats[0] ?? analysis.beats[0] ?? 0;
+        const validBeats = analysis.beats.filter((b) => b >= firstOnset - 0.08);
+        const clipShift = track.offsetSec - track.trimStartSec;
+        const secPerQBeat = 60 / Math.max(24, resolvedBpm);
+
+        const audioTimeAtBeatIndex = (floatBeatIdx: number): number => {
+          if (validBeats.length < 2) {
+            return firstOnset + (floatBeatIdx / Math.max(0.25, resolved.beatRatio)) * secPerQBeat;
+          }
+          if (floatBeatIdx <= 0) return validBeats[0];
+          const maxI = validBeats.length - 1;
+          if (floatBeatIdx >= maxI) {
+            const extraQ = (floatBeatIdx - maxI) / Math.max(0.25, resolved.beatRatio);
+            return validBeats[maxI] + extraQ * secPerQBeat;
+          }
+          const i0 = Math.floor(floatBeatIdx);
+          const frac = floatBeatIdx - i0;
+          return validBeats[i0] + frac * (validBeats[i0 + 1] - validBeats[i0]);
+        };
+
+        const stepAnchors: Record<string, number> = {};
+        let cumQBeats = 0;
+        let prevSec = -1;
+        for (let sIdx = 0; sIdx < steps.length; sIdx++) {
+          const mIdx = steps[sIdx].measureIndex;
+          const rawAudioSec = audioTimeAtBeatIndex(cumQBeats * resolved.beatRatio) + clipShift;
+          const safeSec = Math.max(prevSec + 0.06, Math.max(0, Number(rawAudioSec.toFixed(3))));
+          stepAnchors[String(sIdx)] = safeSec;
+          prevSec = safeSec;
+          cumQBeats += canonQBeats[mIdx] ?? 4;
+          lockedCount++;
+        }
+        d.score.stepSyncStartSecs = stepAnchors;
+      });
+
+      if (wasPlaying) {
+        const nextProj = get().project;
+        if (nextProj) {
+          void audioEngine.start(nextProj, get().currentTimeSec, get().loopEnabled, () => {
+            set({ isPlaying: false });
           });
         }
-      });
+      }
+
       get().showToast(
-        `已自动对齐至「${track.name}」（BPM ${analysis.bpm}，锁定 ${Math.min(
-          proj.score.measures.length,
-          track.analysis.downbeats.length
-        )} 个小节同步锚点）`,
+        `已按实播曲式对齐至「${track.name}」（♩=${resolvedBpm} · 锁定全部 ${lockedCount} 步小节拍点，含反复段落）`,
+        "success"
+      );
+    },
+
+    setStepSyncAnchor: (stepIndex, musicalStartSec) => {
+      mutateProject((d) => {
+        if (!d.score.stepSyncStartSecs) d.score.stepSyncStartSecs = {};
+        if (musicalStartSec === null || musicalStartSec === undefined) {
+          delete d.score.stepSyncStartSecs[String(stepIndex)];
+        } else {
+          d.score.stepSyncStartSecs[String(stepIndex)] = Math.max(0, Number(musicalStartSec.toFixed(3)));
+        }
+      });
+    },
+
+    nudgeAudioScoreSync: (deltaSec) => {
+      const proj = get().project;
+      if (!proj) return;
+      const wasPlaying = get().isPlaying;
+
+      mutateProject((d) => {
+        const stepMap = d.score.stepSyncStartSecs ?? {};
+        const keys = Object.keys(stepMap);
+        if (keys.length > 0) {
+          const nextMap: Record<string, number> = {};
+          for (const k of keys) {
+            nextMap[k] = Math.max(0, Number((stepMap[k] + deltaSec).toFixed(3)));
+          }
+          d.score.stepSyncStartSecs = nextMap;
+        } else if (d.audioTracks.length > 0) {
+          const targetId = get().selection.trackId ?? d.audioTracks[0].id;
+          const tr = d.audioTracks.find((t) => t.id === targetId) ?? d.audioTracks[0];
+          tr.offsetSec = Number((tr.offsetSec - deltaSec).toFixed(3));
+        }
+      });
+
+      if (wasPlaying) {
+        const nextProj = get().project;
+        if (nextProj) {
+          void audioEngine.start(nextProj, get().currentTimeSec, get().loopEnabled, () => {
+            set({ isPlaying: false });
+          });
+        }
+      }
+
+      const ms = Math.round(Math.abs(deltaSec) * 1000);
+      get().showToast(`已将曲谱游标整体${deltaSec < 0 ? "提前" : "推迟"} ${ms}ms`, "info");
+    },
+
+    setTapSyncMode: (enabled, startFromStep) => {
+      const proj = get().project;
+      if (!proj) {
+        set({ tapSyncMode: false });
+        return;
+      }
+      if (!enabled) {
+        set({ tapSyncMode: false });
+        return;
+      }
+      const tl = buildProjectTimeline(proj);
+      const curLoc = locatePlayhead(tl, get().isPlaying ? audioEngine.getCurrentTimeSec() : get().currentTimeSec);
+      const initStep =
+        startFromStep !== undefined
+          ? Math.max(0, Math.min(Math.max(0, tl.measureTimings.length - 1), startFromStep))
+          : get().currentTimeSec <= tl.countInSec + 0.1
+            ? 0
+            : curLoc.stepIndex;
+
+      set({ tapSyncMode: true, tapNextStepIndex: initStep });
+      get().showToast(
+        `已开启实听打拍校准：播放音乐时，听到目标小节第 1 拍按 [K] 键或点击「打拍锁定」即可实时校准游标！`,
+        "info"
+      );
+    },
+
+    setTapNextStepIndex: (stepIndex) => {
+      const proj = get().project;
+      if (!proj) return;
+      const tl = buildProjectTimeline(proj);
+      const clamped = Math.max(0, Math.min(Math.max(0, tl.measureTimings.length - 1), stepIndex));
+      set({ tapNextStepIndex: clamped });
+    },
+
+    tapMeasureSyncAnchor: () => {
+      const { project, isPlaying, currentTimeSec, tapNextStepIndex, loopEnabled } = get();
+      if (!project) return;
+      const tl = buildProjectTimeline(project);
+      if (tl.measureTimings.length === 0) return;
+
+      const targetStep = Math.max(0, Math.min(tl.measureTimings.length - 1, tapNextStepIndex));
+      const nowSec = isPlaying ? audioEngine.getCurrentTimeSec() : currentTimeSec;
+      const musicalSec = Math.max(0, Number((nowSec - tl.countInSec).toFixed(3)));
+      const targetMt = tl.measureTimings[targetStep];
+
+      mutateProject((d) => {
+        if (!d.score.stepSyncStartSecs) d.score.stepSyncStartSecs = {};
+        d.score.stepSyncStartSecs[String(targetStep)] = musicalSec;
+
+        // If user just tapped a consecutive step without trailing anchors, adapt defaultTempo to live tapped BPM!
+        const hasLaterAnchors = Object.keys(d.score.stepSyncStartSecs).some((k) => Number(k) > targetStep);
+        if (!hasLaterAnchors && targetStep > 0) {
+          const prevStr = String(targetStep - 1);
+          const prevAnchor = d.score.stepSyncStartSecs[prevStr];
+          if (prevAnchor !== undefined && musicalSec > prevAnchor + 0.2) {
+            const prevMt = tl.measureTimings[targetStep - 1];
+            const qBeats = prevMt?.totalQuarterBeats ?? 4;
+            const liveBpm = Math.round(((qBeats * 60) / (musicalSec - prevAnchor)) * 10) / 10;
+            if (liveBpm >= 28 && liveBpm <= 260) {
+              d.score.defaultTempo = liveBpm;
+            }
+          }
+        }
+      });
+
+      // Seamlessly refresh synth/metronome schedule if playing
+      if (isPlaying) {
+        const nextProj = get().project;
+        if (nextProj) {
+          void audioEngine.start(nextProj, nowSec, loopEnabled, () => {
+            set({ isPlaying: false });
+          });
+        }
+      }
+
+      if (targetStep + 1 < tl.measureTimings.length) {
+        set({
+          tapNextStepIndex: targetStep + 1,
+          selection: { ...get().selection, measureIndex: tl.measureTimings[targetStep + 1].measureIndex },
+        });
+      } else {
+        set({ tapSyncMode: false });
+        get().showToast(
+          `全部 ${tl.measureTimings.length} 步实播小节打拍校准完成！现在预览与导出视频将与音乐节奏完全一致`,
+          "success"
+        );
+        return;
+      }
+
+      get().showToast(
+        `已锁定第 ${targetMt.measureNumber} 小节${targetMt.passNumber > 1 ? `(第${targetMt.passNumber}遍)` : ""} @ ${musicalSec.toFixed(2)}s`,
         "success"
       );
     },
 
     clearAllSyncAnchors: () => {
+      const wasPlaying = get().isPlaying;
       mutateProject((d) => {
+        d.score.stepSyncStartSecs = {};
         d.score.measures.forEach((m) => {
           m.syncStartSec = null;
         });
       });
+      if (wasPlaying) {
+        const nextProj = get().project;
+        if (nextProj) {
+          void audioEngine.start(nextProj, get().currentTimeSec, get().loopEnabled, () => {
+            set({ isPlaying: false });
+          });
+        }
+      }
       get().showToast("已清除全部时间轴同步锚点（恢复均匀 BPM 播放）", "info");
     },
 
@@ -1458,6 +1744,102 @@ export const useStudioStore = create<StudioState>((set, get) => {
         if (side === "start") m.introParenStart = !m.introParenStart;
         else m.introParenEnd = !m.introParenEnd;
       });
+    },
+
+    toggleEventIntroParen: (side, target) => {
+      const { selection, project } = get();
+      if (!project) return;
+      const mIdx = target?.measureIndex ?? selection.measureIndex;
+      const partId = target?.partId ?? selection.partId;
+      const staffIdx = target?.staffIndex ?? selection.staffIndex;
+      const eventId = target?.eventId !== undefined ? target.eventId : selection.eventId;
+      const skey = `${partId}:${staffIdx}`;
+
+      let feedbackMsg = "";
+      mutateProject((d) => {
+        const m = d.score.measures[mIdx];
+        if (!m) return;
+        const evs = m.staves[skey]?.events ?? Object.values(m.staves)[0]?.events ?? [];
+        if (evs.length === 0) {
+          if (side === "start") m.introParenStart = !m.introParenStart;
+          else m.introParenEnd = !m.introParenEnd;
+          return;
+        }
+
+        let targetEv = eventId ? evs.find((e) => e.id === eventId) : undefined;
+        if (!targetEv) {
+          targetEv = side === "start" ? evs[0] : evs[evs.length - 1];
+        }
+
+        // If user clicked a specific interior beat "0" inside a multi-beat rest ("0 0 0 0"),
+        // split the rest into 1-beat quarter rests so "(" or ")" lands on that exact beat!
+        const subIdx = target?.subBeatIndex ?? 0;
+        if (targetEv && targetEv.type === "rest" && (targetEv.duration === "whole" || targetEv.duration === "half")) {
+          const meta = getEffectiveMeasureMeta(d.score, mIdx);
+          const totalRestBeats =
+            evs.length === 1 && targetEv.duration === "whole" && (targetEv.dots ?? 0) === 0
+              ? Math.max(1, Math.round(measureCapacityBeats(meta.timeSignature)))
+              : Math.max(1, Math.round(eventBeats(targetEv)));
+          const needSplit =
+            totalRestBeats > 1 &&
+            ((side === "start" && subIdx > 0) || (side === "end" && subIdx < totalRestBeats - 1));
+          if (needSplit) {
+            const clampedSub = Math.max(0, Math.min(totalRestBeats - 1, subIdx));
+            const evPos = evs.indexOf(targetEv);
+            const pieces: ScoreEvent[] = Array.from({ length: totalRestBeats }, (_, k) => ({
+              id: k === 0 ? targetEv!.id : uid("ev"),
+              type: "rest",
+              pitches: [],
+              duration: "quarter",
+              dots: 0,
+              introParenStart: k === 0 ? targetEv!.introParenStart : false,
+              introParenEnd: k === totalRestBeats - 1 ? targetEv!.introParenEnd : false,
+            }));
+            evs.splice(evPos, 1, ...pieces);
+            targetEv = pieces[clampedSub];
+          }
+        }
+
+        if (side === "start") {
+          const next = !targetEv.introParenStart;
+          targetEv.introParenStart = next;
+          if (next && m.introParenStart) {
+            m.introParenStart = false;
+          }
+          const posIdx = evs.indexOf(targetEv) + 1;
+          feedbackMsg = next
+            ? `已在第 ${mIdx + 1} 小节第 ${posIdx} 个音符前添加前奏左括号 (`
+            : `已移除该音符前的前奏左括号 (`;
+        } else {
+          const next = !targetEv.introParenEnd;
+          targetEv.introParenEnd = next;
+          // Clear legacy whole-measure trailing ")" if present so ")" sits cleanly right after this note instead of jumping to measure end!
+          if (next && m.introParenEnd) {
+            m.introParenEnd = false;
+          }
+          const posIdx = evs.indexOf(targetEv) + 1;
+          feedbackMsg = next
+            ? `已在第 ${mIdx + 1} 小节第 ${posIdx} 个音符后添加前奏右括号 )`
+            : `已移除该音符后的前奏右括号 )`;
+        }
+      });
+      if (feedbackMsg) get().showToast(feedbackMsg, "success");
+    },
+
+    clearMeasureIntroParens: (index) => {
+      mutateProject((d) => {
+        const m = d.score.measures[index];
+        if (!m) return;
+        m.introParenStart = false;
+        m.introParenEnd = false;
+        for (const st of Object.values(m.staves)) {
+          for (const ev of st.events) {
+            ev.introParenStart = false;
+            ev.introParenEnd = false;
+          }
+        }
+      });
+      get().showToast(`已清除第 ${index + 1} 小节内的全部前奏括号`, "info");
     },
   };
 });

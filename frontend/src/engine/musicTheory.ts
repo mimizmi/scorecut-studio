@@ -93,6 +93,39 @@ export function measureCapacityBeats(ts: TimeSignature): number {
   return ts.beats * (4 / ts.beatType);
 }
 
+/**
+ * Compute per-event quarter-beat durations for a staff inside a measure.
+ * A single unadorned whole rest represents a full-measure rest (`measureCapacityBeats(ts)`)
+ * in any time signature (e.g. 3.0 beats in 3/4, 2.0 in 2/4, 4.0 in 4/4).
+ */
+export function staffEventBeatsList(events: ScoreEvent[], ts: TimeSignature): number[] {
+  const cap = Math.max(0.25, measureCapacityBeats(ts));
+  if (
+    events.length === 1 &&
+    events[0].type === "rest" &&
+    events[0].duration === "whole" &&
+    (events[0].dots ?? 0) === 0
+  ) {
+    return [cap];
+  }
+  return events.map((e) => Math.max(0.125, eventBeats(e)));
+}
+
+/**
+ * True rhythmic quarter-beat span of a measure: honors pickup/anacrusis measures (e.g. 1 or 2 beats),
+ * full-bar whole rests in non-4/4 meters, and overfull OMR/edited measures without freezing or overlapping.
+ */
+export function measureEffectiveQuarterBeats(measure: Measure, ts: TimeSignature): number {
+  const cap = Math.max(0.25, measureCapacityBeats(ts));
+  let maxBeats = 0;
+  for (const st of Object.values(measure.staves)) {
+    if (!st || !st.events || st.events.length === 0) continue;
+    const sum = staffEventBeatsList(st.events, ts).reduce((a, b) => a + b, 0);
+    if (sum > maxBeats) maxBeats = sum;
+  }
+  return maxBeats > 0.01 ? maxBeats : cap;
+}
+
 export function pitchToMidi(p: Pitch): number {
   return Math.max(12, Math.min(120, (p.octave + 1) * 12 + STEP_TO_SEMITONE[p.step] + (p.alter || 0)));
 }

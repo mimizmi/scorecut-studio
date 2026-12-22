@@ -271,8 +271,6 @@ def compile_jianpu_measure(
         .replace("♯", "#")
         .replace("♭", "b")
         .replace("♮", "=")
-        .replace("（", "(")
-        .replace("）", ")")
         .replace("|", " ")
     )
     # Ensure standalone "-" tokens separated when written like "6,- - -" or "3-7,-"
@@ -281,16 +279,32 @@ def compile_jianpu_measure(
         s = s.replace("--", "- -")
 
     raw_tokens = [t for t in s.split() if t]
-    # Intermediate items: dict with kind="note"|"rest", beats, pitch, grace, slur_start, slur_end, tied, art, dyn
+    # Intermediate items: dict with kind="note"|"rest", beats, pitch, grace, slur_start, slur_end, intro_s, intro_e, tied, art, dyn
     items: list[dict] = []
     pending_slur_start = False
+    pending_intro_start = False
     pending_art: str | None = None
     pending_dyn: str | None = None
 
     for tok in raw_tokens:
+        if tok in ("（", "[intro(]"):
+            pending_intro_start = True
+            continue
+        if tok in ("）", "[intro)]"):
+            if items:
+                items[-1]["intro_e"] = True
+            continue
+
         # Standalone bracket tag like "[v]" or "[m]" or "[mf]"
         if tok.startswith("[") and tok.endswith("]") and len(tok) > 2:
             tag = tok[1:-1].strip().lower()
+            if tag == "intro(":
+                pending_intro_start = True
+                continue
+            if tag == "intro)":
+                if items:
+                    items[-1]["intro_e"] = True
+                continue
             if tag in ("v", "breath", "fermata", "ferm", "hold"):
                 if items:
                     items[-1]["art"] = ART_TAG_MAP[tag]
@@ -302,13 +316,19 @@ def compile_jianpu_measure(
                 pending_dyn = tag
             continue
 
+        intro_s = pending_intro_start
+        pending_intro_start = False
         slur_s = pending_slur_start
         pending_slur_start = False
-        while tok.startswith("("):
-            slur_s = True
+        while tok and tok[0] in ("(", "（"):
+            if tok[0] == "（":
+                intro_s = True
+            else:
+                slur_s = True
             tok = tok[1:]
         if not tok:
             pending_slur_start = slur_s
+            pending_intro_start = intro_s
             continue
 
         # Extract inline bracket tags e.g. "2[m]", "1 - - -[fermata]", "#4/[m]~" FIRST so trailing ~ / ) / - are exposed!
@@ -316,9 +336,14 @@ def compile_jianpu_measure(
         pending_art = None
         inline_dyn = pending_dyn
         pending_dyn = None
+        intro_e = False
         for bmatch in re.findall(r"\[([^\]]+)\]", tok):
             bt = bmatch.strip().lower()
-            if bt in ART_TAG_MAP:
+            if bt == "intro(":
+                intro_s = True
+            elif bt == "intro)":
+                intro_e = True
+            elif bt in ART_TAG_MAP:
                 inline_art = ART_TAG_MAP[bt]
             elif bt in DYN_SET:
                 inline_dyn = bt
@@ -326,15 +351,17 @@ def compile_jianpu_measure(
 
         slur_e = False
         tied = False
-        # Strip trailing ~ and ) in any order
-        while tok and tok[-1] in (")", "~"):
+        # Strip trailing ~, ), and ） in any order
+        while tok and tok[-1] in (")", "）", "~"):
             if tok[-1] == ")":
                 slur_e = True
+            elif tok[-1] == "）":
+                intro_e = True
             elif tok[-1] == "~":
                 tied = True
             tok = tok[:-1]
 
-        # Prolonging dash "-" (including "-[fermata]", "-)", "-~", "-[v]")!
+        # Prolonging dash "-" (including "-[fermata]", "-)", "-）", "-~", "-[v]")!
         if tok == "-":
             if items:
                 items[-1]["beats"] += beat_q
@@ -342,6 +369,8 @@ def compile_jianpu_measure(
                     items[-1]["art"] = inline_art
                 if slur_e:
                     items[-1]["slur_end"] = True
+                if intro_e:
+                    items[-1]["intro_e"] = True
                 if tied:
                     items[-1]["tied"] = True
             continue
@@ -357,6 +386,16 @@ def compile_jianpu_measure(
                     grace_list.append(gp)
 
         if not tok:
+            if items:
+                if intro_e:
+                    items[-1]["intro_e"] = True
+                if slur_e:
+                    if items[-1]["kind"] == "rest":
+                        items[-1]["intro_e"] = True
+                    else:
+                        items[-1]["slur_end"] = True
+                if tied:
+                    items[-1]["tied"] = True
             continue
 
         # Match core Jianpu note or rest: ([acc])([0-7])([,']*)([/]*)([.]*)
@@ -382,6 +421,8 @@ def compile_jianpu_measure(
                 "grace": [],
                 "slur_start": False,
                 "slur_end": False,
+                "intro_s": intro_s or slur_s,
+                "intro_e": intro_e or slur_e,
                 "tied": False,
                 "art": inline_art,
                 "dyn": inline_dyn,
@@ -397,6 +438,8 @@ def compile_jianpu_measure(
                 "grace": grace_list[:3],
                 "slur_start": slur_s,
                 "slur_end": slur_e,
+                "intro_s": intro_s,
+                "intro_e": intro_e,
                 "tied": tied,
                 "art": inline_art,
                 "dyn": inline_dyn,
@@ -406,8 +449,9 @@ def compile_jianpu_measure(
         dur, dots = beats_to_duration_events(cap_q)[0]
         return [ScoreEvent(id=_uid(), type="rest", pitches=[], duration=dur, dots=dots)]
 
-    # Merge full-measure rests ("0 0 0 0" in 4/4 -> single whole rest so Jianpu renders "0 0 0 0" & staff renders whole rest!)
-    if all(it["kind"] == "rest" for it in items):
+    # Merge full-measure rests ("0 0 0 0" in 4/4 -> single whole rest) ONLY if no mid-measure intro parens exist!
+    has_any_intro_paren = any(it.get("intro_s") or it.get("intro_e") for it in items)
+    if all(it["kind"] == "rest" for it in items) and not has_any_intro_paren:
         total_r = sum(it["beats"] for it in items)
         events = [
             ScoreEvent(id=_uid(), type="rest", pitches=[], duration=d, dots=dt)
@@ -421,8 +465,18 @@ def compile_jianpu_measure(
     for it in items:
         parts = beats_to_duration_events(it["beats"])
         if it["kind"] == "rest":
-            for d, dt in parts:
-                events.append(ScoreEvent(id=_uid(), type="rest", pitches=[], duration=d, dots=dt))
+            for r_i, (d, dt) in enumerate(parts):
+                events.append(
+                    ScoreEvent(
+                        id=_uid(),
+                        type="rest",
+                        pitches=[],
+                        duration=d,
+                        dots=dt,
+                        introParenStart=bool(it.get("intro_s")) if r_i == 0 else False,
+                        introParenEnd=bool(it.get("intro_e")) if r_i == len(parts) - 1 else False,
+                    )
+                )
             continue
 
         lyr = lyrics[note_idx] if (lyrics and note_idx < len(lyrics) and lyrics[note_idx]) else None
@@ -452,6 +506,8 @@ def compile_jianpu_measure(
                     duration=d,
                     dots=dt,
                     slur=slur_val,
+                    introParenStart=bool(it.get("intro_s")) if is_first else False,
+                    introParenEnd=bool(it.get("intro_e")) if is_last else False,
                     articulation=it["art"] if is_last else None,
                     dynamic=it["dyn"] if is_first else None,
                     lyric=lyr if is_first else None,
