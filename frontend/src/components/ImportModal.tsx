@@ -28,8 +28,8 @@ type AiProvider = "openai" | "deepseek" | "gemini";
 const AI_PROVIDER_PRESETS: Record<AiProvider, { baseUrl: string; model: string; hint: string }> = {
   deepseek: {
     baseUrl: "https://api.deepseek.com/v1",
-    model: "deepseek-chat",
-    hint: "支持 DeepSeek 官方或硅基流动/本地 Ollama 的 DeepSeek-VL2 视觉模型（如 deepseek-ai/deepseek-vl2）",
+    model: "deepseek-flash",
+    hint: "推荐使用 DeepSeek 视觉模型 deepseek-flash（已自动关闭默认思考模式避免 JSON 正文为空），也兼容硅基流动 / 本地 Ollama 的 DeepSeek-VL2",
   },
   openai: {
     baseUrl: "https://api.openai.com/v1",

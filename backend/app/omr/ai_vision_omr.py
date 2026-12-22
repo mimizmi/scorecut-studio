@@ -102,16 +102,87 @@ def _uid(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:8]}"
 
 
-def _extract_json(text: str) -> dict:
-    cleaned = text.strip()
+def _extract_json(text: str, finish_reason: str = "", model: str = "") -> dict:
+    # Strip any inline <think>...</think> blocks emitted by reasoning models
+    cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL | re.IGNORECASE).strip()
+    if not cleaned:
+        reason_hint = (
+            "输出达到 token 上限被截断（思考模式可能占满了输出额度）"
+            if finish_reason == "length"
+            else f"finish_reason={finish_reason or 'unknown'}"
+        )
+        raise ValueError(
+            f"模型 {model or ''} 返回了空内容（{reason_hint}），未能解析出乐谱 JSON。"
+            "建议确认模型支持视觉识谱，或重试/更换为 deepseek-flash（非思考模式）/ gpt-4o / gemini-2.5-flash。"
+        )
     m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, re.DOTALL)
     if m:
         cleaned = m.group(1)
     start = cleaned.find("{")
     end = cleaned.rfind("}")
-    if start != -1 and end != -1:
-        cleaned = cleaned[start:end + 1]
-    return json.loads(cleaned)
+    if start == -1 or end == -1 or end <= start:
+        snippet = cleaned[:220].replace("\n", " ")
+        trunc = "（可能输出被截断，未闭合 JSON）" if finish_reason == "length" else ""
+        raise ValueError(f"模型未返回有效 JSON 对象{trunc}：{snippet}")
+    candidate = cleaned[start:end + 1]
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        # Remove trailing commas before } or ] that some models emit
+        repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
+        try:
+            return json.loads(repaired)
+        except json.JSONDecodeError as exc:
+            snippet = candidate[:220].replace("\n", " ")
+            trunc = "输出可能已达到 token 上限被截断。" if finish_reason == "length" else ""
+            raise ValueError(f"乐谱 JSON 解析失败（{exc.msg}）。{trunc}返回片段：{snippet}") from exc
+
+
+def _extract_message_text(message: dict) -> str:
+    content = message.get("content")
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") in ("text", "output_text"):
+                parts.append(str(item.get("text") or ""))
+        return "\n".join(parts)
+    if content is None:
+        return ""
+    return str(content)
+
+
+def _normalize_chat_url(base_url: str, provider: str) -> str:
+    raw = (base_url or "").strip().rstrip("/")
+    if not raw:
+        raw = "https://api.deepseek.com/v1" if provider == "deepseek" else "https://api.openai.com/v1"
+    if raw.endswith("/chat/completions"):
+        return raw
+    return f"{raw}/chat/completions"
+
+
+def _parse_json_response(resp: httpx.Response, label: str) -> dict:
+    raw = resp.text or ""
+    if not raw.strip():
+        raise ValueError(
+            f"{label} 返回了空响应体（HTTP {resp.status_code}，Content-Type: {resp.headers.get('content-type', 'unknown')}）。"
+            "请检查 Base URL、网络代理或模型是否支持图片输入。"
+        )
+    try:
+        data = resp.json()
+    except Exception as exc:
+        snippet = raw.strip()[:240].replace("\n", " ")
+        raise ValueError(
+            f"{label} 返回了非 JSON 内容（HTTP {resp.status_code}，Content-Type: {resp.headers.get('content-type', 'unknown')}）：{snippet}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{label} 返回了异常 JSON 结构：{str(data)[:200]}")
+    if data.get("error"):
+        err = data["error"]
+        msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+        raise ValueError(f"{label} 返回错误：{msg[:300]}")
+    return data
 
 
 def _sanitize_pitch(p: dict) -> Pitch | None:
@@ -198,7 +269,8 @@ async def _call_vision_model(
     api_key: str,
     base_url: str,
     model: str,
-) -> str:
+) -> tuple[str, str]:
+    """Returns (raw_text, finish_reason) with defensive handling for DeepSeek thinking models & gateways."""
     if provider == "gemini":
         endpoint = (
             f"{base_url.rstrip('/')}/models/{model}:generateContent?key={api_key.strip()}"
@@ -226,17 +298,24 @@ async def _call_vision_model(
         )
         if resp.status_code >= 400:
             raise ValueError(f"Gemini 接口调用失败 ({resp.status_code}): {resp.text[:300]}")
-        body = resp.json()
-        return body["candidates"][0]["content"]["parts"][0]["text"]
+        body = _parse_json_response(resp, "Gemini 接口")
+        candidates = body.get("candidates") or []
+        if not candidates:
+            raise ValueError(f"Gemini 未返回候选结果：{str(body)[:240]}")
+        cand = candidates[0]
+        parts = ((cand.get("content") or {}).get("parts")) or []
+        text = "".join(str(pt.get("text") or "") for pt in parts if isinstance(pt, dict))
+        return text, str(cand.get("finishReason") or "")
 
-    effective_base = base_url.strip() or (
-        "https://api.deepseek.com/v1" if provider == "deepseek" else "https://api.openai.com/v1"
-    )
-    url = f"{effective_base.rstrip('/')}/chat/completions"
-    payload = {
+    label = "DeepSeek 接口" if provider == "deepseek" else "OpenAI 兼容接口"
+    url = _normalize_chat_url(base_url, provider)
+    headers = {"Authorization": f"Bearer {api_key.strip()}", "Content-Type": "application/json"}
+    is_deepseek_like = provider == "deepseek" or "deepseek" in model.lower()
+
+    payload: dict = {
         "model": model,
         "temperature": 0.1,
-        "max_tokens": 8192,
+        "max_tokens": 16384,
         "messages": [
             {"role": "system", "content": OMR_SYSTEM_PROMPT},
             {
@@ -248,25 +327,72 @@ async def _call_vision_model(
             },
         ],
     }
-    resp = await client.post(
-        url,
-        headers={"Authorization": f"Bearer {api_key.strip()}", "Content-Type": "application/json"},
-        json=payload,
-    )
-    # Fallback without max_tokens if a compatible gateway rejects 8192
-    if resp.status_code == 400 and "max_tokens" in resp.text.lower():
-        payload.pop("max_tokens", None)
-        resp = await client.post(
-            url,
-            headers={"Authorization": f"Bearer {api_key.strip()}", "Content-Type": "application/json"},
-            json=payload,
-        )
+    # DeepSeek Flash / V4 vision enables thinking mode by default, which can burn the entire max_tokens
+    # budget inside reasoning_content and leave message.content empty (""). Disable thinking for direct JSON OMR.
+    if is_deepseek_like:
+        payload["thinking"] = {"type": "disabled"}
+
+    async def _post_with_fallbacks(cur_payload: dict) -> httpx.Response:
+        r = await client.post(url, headers=headers, json=cur_payload)
+        for _ in range(4):
+            if r.status_code != 400:
+                break
+            err_low = (r.text or "").lower()
+            changed = False
+            if "thinking" in cur_payload and "thinking" in err_low:
+                cur_payload.pop("thinking", None)
+                changed = True
+            elif "max_tokens" in cur_payload and "max_tokens" in err_low:
+                if cur_payload["max_tokens"] > 8192:
+                    cur_payload["max_tokens"] = 8192
+                else:
+                    cur_payload.pop("max_tokens", None)
+                changed = True
+            elif "temperature" in cur_payload and "temperature" in err_low:
+                cur_payload.pop("temperature", None)
+                changed = True
+            elif "detail" in err_low:
+                for msg in cur_payload.get("messages", []):
+                    if isinstance(msg.get("content"), list):
+                        for blk in msg["content"]:
+                            if isinstance(blk, dict) and blk.get("type") == "image_url":
+                                blk["image_url"].pop("detail", None)
+                                changed = True
+            if not changed:
+                break
+            r = await client.post(url, headers=headers, json=cur_payload)
+        return r
+
+    resp = await _post_with_fallbacks(payload)
     if resp.status_code >= 400:
-        raise ValueError(
-            f"{'DeepSeek' if provider == 'deepseek' else 'OpenAI 兼容'}接口返回错误 ({resp.status_code}): {resp.text[:300]}"
-        )
-    body = resp.json()
-    return body["choices"][0]["message"]["content"]
+        raise ValueError(f"{label}返回错误 ({resp.status_code}): {resp.text[:320]}")
+
+    body = _parse_json_response(resp, label)
+    choices = body.get("choices") or []
+    if not choices:
+        raise ValueError(f"{label} 未返回 choices 字段：{str(body)[:240]}")
+
+    choice = choices[0] or {}
+    finish_reason = str(choice.get("finish_reason") or "")
+    msg_obj = choice.get("message") or {}
+    text = _extract_message_text(msg_obj)
+    reasoning = str(msg_obj.get("reasoning_content") or "")
+
+    if not text.strip():
+        # Some reasoning models finish writing JSON inside reasoning_content or exhaust max_tokens while thinking
+        if reasoning.strip() and "{" in reasoning and '"measures"' in reasoning:
+            return reasoning, finish_reason
+        if reasoning.strip():
+            hint = (
+                "思考过程耗尽了输出 token 上限，导致正文为空。"
+                if finish_reason == "length"
+                else "模型仅输出了思考过程，未输出 JSON 正文。"
+            )
+            raise ValueError(
+                f"{label}（{model}）{hint} 请检查所选模型或网关是否支持关闭 thinking / 提高 max_tokens。"
+            )
+
+    return text, finish_reason
 
 
 async def recognize_score_ai_vision(
@@ -318,7 +444,7 @@ async def recognize_score_ai_vision(
     repeat_count = 0
     volta_count = 0
 
-    async with httpx.AsyncClient(timeout=150.0) as client:
+    async with httpx.AsyncClient(timeout=180.0) as client:
         for p_idx, b64 in enumerate(b64_images):
             if p_idx == 0:
                 prompt = (
@@ -333,8 +459,8 @@ async def recognize_score_ai_vision(
                     f"openVoltaEnding={open_ending_num or 'none'}. "
                     "If an ending bracket continues from the previous page, mark those measures as position 'middle' until 'end'."
                 )
-            raw_text = await _call_vision_model(client, b64, prompt, provider, api_key, base_url, model)
-            parsed = _extract_json(raw_text)
+            raw_text, finish_reason = await _call_vision_model(client, b64, prompt, provider, api_key, base_url, model)
+            parsed = _extract_json(raw_text, finish_reason=finish_reason, model=model)
 
             if p_idx == 0:
                 detected_title = str(parsed.get("title") or detected_title)
