@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import uuid
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .audio.analyzer import analyze_audio_file, transcribe_audio_melody_to_score
+from .runtime_paths import get_ffmpeg_executable, get_frontend_dist_dir, subprocess_no_window_kwargs
 from .models import (
     AudioTrack,
     CreateProjectRequest,
@@ -22,7 +24,6 @@ from .omr.local_omr import recognize_score_local
 from .parsers.abc_parser import parse_abc_text
 from .parsers.midi_parser import export_midi, parse_midi_bytes
 from .parsers.musicxml_parser import export_musicxml, parse_musicxml_bytes
-from .runtime_paths import get_frontend_dist_dir
 from .storage import (
     create_project,
     delete_project,
@@ -315,11 +316,39 @@ def api_transcribe_audio(project_id: str, track_id: str, beatsPerMeasure: int = 
 # ---------------------------------------------------------------------------
 
 @app.get("/api/projects/{project_id}/media/{filename}")
-def api_get_media(project_id: str, filename: str) -> FileResponse:
+def api_get_media(
+    project_id: str,
+    filename: str,
+    format: str | None = None,
+) -> FileResponse:
     safe_name = Path(filename).name
-    fpath = media_dir(project_id) / safe_name
+    mdir = media_dir(project_id)
+    fpath = mdir / safe_name
     if not fpath.exists():
         raise HTTPException(status_code=404, detail="媒体文件不存在")
+
+    # Universal 16-bit 44.1kHz stereo PCM WAV fallback via bundled FFmpeg for codecs
+    # unsupported by stock Electron/Chromium WebAudio (e.g. .m4a / .aac / .wma / 24-bit extensible WAV)
+    if format == "wav":
+        wav_cache = mdir / f".{safe_name}.pcm16_preview.wav"
+        if not wav_cache.exists() or wav_cache.stat().st_mtime < fpath.stat().st_mtime:
+            cmd = [
+                get_ffmpeg_executable(),
+                "-y",
+                "-v", "error",
+                "-i", str(fpath),
+                "-vn",
+                "-ac", "2",
+                "-ar", "44100",
+                "-c:a", "pcm_s16le",
+                str(wav_cache),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, check=False, **subprocess_no_window_kwargs())
+            if proc.returncode != 0 or not wav_cache.exists():
+                err = proc.stderr.decode("utf-8", errors="replace").strip()
+                raise HTTPException(status_code=422, detail=f"FFmpeg 预览音频转码失败: {err or '未知错误'}")
+        return FileResponse(wav_cache, media_type="audio/wav")
+
     return FileResponse(fpath)
 
 

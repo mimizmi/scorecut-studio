@@ -82,7 +82,11 @@ export const App: React.FC = () => {
 
       if (e.code === "Space") {
         e.preventDefault();
-        void state.togglePlay();
+        if (e.shiftKey) {
+          void state.playFromSelectedMeasure();
+        } else {
+          void state.togglePlay();
+        }
         return;
       }
 

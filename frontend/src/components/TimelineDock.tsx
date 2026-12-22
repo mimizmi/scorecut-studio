@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Crosshair,
   Hand,
+  Loader2,
   Magnet,
   Maximize2,
   Music2,
@@ -17,13 +18,16 @@ import {
   Plus,
   RefreshCw,
   Repeat,
+  SkipForward,
   Square,
+  Timer,
   Trash2,
   Volume2,
   VolumeX,
   Wand2,
 } from "lucide-react";
 import { api } from "../api/client";
+import { audioEngine } from "../engine/audioEngine";
 import {
   buildProjectTimeline,
   diagnoseAudioScoreSync,
@@ -127,6 +131,7 @@ const WaveformCanvas: React.FC<WaveformCanvasProps> = ({
 export const TimelineDock: React.FC = () => {
   const project = useStudioStore((s) => s.project);
   const isPlaying = useStudioStore((s) => s.isPlaying);
+  const isStartingAudio = useStudioStore((s) => s.isStartingAudio);
   const currentTimeSec = useStudioStore((s) => s.currentTimeSec);
   const loopEnabled = useStudioStore((s) => s.loopEnabled);
   const selection = useStudioStore((s) => s.selection);
@@ -134,11 +139,13 @@ export const TimelineDock: React.FC = () => {
   const tapNextStepIndex = useStudioStore((s) => s.tapNextStepIndex);
 
   const togglePlay = useStudioStore((s) => s.togglePlay);
+  const playFromSelectedMeasure = useStudioStore((s) => s.playFromSelectedMeasure);
   const stopPlayback = useStudioStore((s) => s.stopPlayback);
   const seekTo = useStudioStore((s) => s.seekTo);
   const setLoopEnabled = useStudioStore((s) => s.setLoopEnabled);
   const setSelection = useStudioStore((s) => s.setSelection);
   const updateMixerSettings = useStudioStore((s) => s.updateMixerSettings);
+  const updateVideoConfig = useStudioStore((s) => s.updateVideoConfig);
   const addAudioTrack = useStudioStore((s) => s.addAudioTrack);
   const updateAudioTrack = useStudioStore((s) => s.updateAudioTrack);
   const removeAudioTrack = useStudioStore((s) => s.removeAudioTrack);
@@ -156,6 +163,7 @@ export const TimelineDock: React.FC = () => {
   const [pxPerSec, setPxPerSec] = useState(56);
   const [autoFollow, setAutoFollow] = useState(true);
   const [isGrabbingPan, setIsGrabbingPan] = useState(false);
+  const [outputLevel, setOutputLevel] = useState(0);
   const [viewportInfo, setViewportInfo] = useState({ scrollLeft: 0, clientWidth: 900 });
   const [uploadingAudio, setUploadingAudio] = useState(false);
   const [busyTrackId, setBusyTrackId] = useState<string | null>(null);
@@ -273,6 +281,18 @@ export const TimelineDock: React.FC = () => {
       }
     }
   }, [currentTimeSec, isPlaying, autoFollow, pxPerSec, syncViewportState]);
+
+  // Poll real-time WebAudio output meter while playing so user sees live acoustic signal pulsing
+  useEffect(() => {
+    if (!isPlaying) {
+      setOutputLevel(0);
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setOutputLevel(audioEngine.getOutputLevel());
+    }, 65);
+    return () => window.clearInterval(timer);
+  }, [isPlaying]);
 
   if (!project || !timeline || !loc) return null;
 
@@ -536,13 +556,27 @@ export const TimelineDock: React.FC = () => {
     >
       {/* Transport & Audio Controls Bar */}
       <div className="h-10 shrink-0 bg-[#161a25] border-b border-[#232938] px-3 flex items-center justify-between gap-2.5 overflow-x-auto whitespace-nowrap">
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             onClick={() => void togglePlay()}
             className="w-8 h-7 shrink-0 rounded-md bg-blue-600 hover:bg-blue-500 text-white flex items-center justify-center shadow-sm transition"
             title="播放 / 暂停 (Space)"
           >
-            {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
+            {isStartingAudio ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : isPlaying ? (
+              <Pause className="w-4 h-4" />
+            ) : (
+              <Play className="w-4 h-4 ml-0.5" />
+            )}
+          </button>
+          <button
+            onClick={() => void playFromSelectedMeasure()}
+            className="px-2 h-7 shrink-0 rounded-md bg-[#202636] hover:bg-blue-600/35 border border-[#2c354c] text-blue-300 text-[11px] font-medium flex items-center gap-1 transition"
+            title={`跳过预备拍与前段，直接从当前编辑的第 ${selection.measureIndex + 1} 小节立即播放试听 (Shift+Space)`}
+          >
+            <SkipForward className="w-3 h-3 shrink-0" />
+            <span>播M{selection.measureIndex + 1}</span>
           </button>
           <button
             onClick={stopPlayback}
@@ -574,16 +608,46 @@ export const TimelineDock: React.FC = () => {
                 ? `预备拍 ${loc.countInBeatIndex + 1}`
                 : `M${loc.measureIndex + 1} · 拍 ${loc.beatNumberInMeasure}`}
             </span>
+            {/* Live Audio Output Signal Meter */}
+            <div
+              data-audio-level={outputLevel.toFixed(3)}
+              title={
+                isPlaying
+                  ? `实时音频输出电平: ${Math.round(outputLevel * 100)}% (${audioEngine.getContextState()})`
+                  : "音频输出电平表（播放时跳动表示声音正在正常输出）"
+              }
+              className="ml-0.5 w-10 h-2.5 rounded-xs bg-[#181e2c] overflow-hidden flex items-center p-[1px]"
+            >
+              <div
+                style={{ width: `${Math.round(outputLevel * 100)}%` }}
+                className={`h-full rounded-xs transition-all duration-75 ${
+                  outputLevel > 0.75
+                    ? "bg-amber-400"
+                    : outputLevel > 0.02
+                      ? "bg-emerald-400"
+                      : "bg-zinc-600"
+                }`}
+              />
+            </div>
           </div>
         </div>
 
-        {/* Built-in Score Synth & Metronome quick toggles */}
-        <div className="flex items-center gap-2.5 text-[11px] shrink-0">
+        {/* Built-in Score Synth, Metronome & Count-In quick toggles */}
+        <div className="flex items-center gap-2 text-[11px] shrink-0">
           <div className="flex items-center gap-1.5 bg-[#0f131b] px-2 py-1 rounded border border-[#232938] shrink-0">
             <button
-              onClick={() => updateMixerSettings({ scoreSynthMuted: !project.scoreSynthMuted })}
+              onClick={() =>
+                updateMixerSettings({
+                  scoreSynthMuted: !project.scoreSynthMuted,
+                  ...(project.scoreSynthMuted && project.scoreSynthVolume <= 0.05
+                    ? { scoreSynthVolume: 0.8 }
+                    : {}),
+                })
+              }
               className={`flex items-center gap-1 whitespace-nowrap ${
-                project.scoreSynthMuted ? "text-zinc-500 line-through" : "text-emerald-400"
+                project.scoreSynthMuted || project.scoreSynthVolume <= 0.01
+                  ? "text-zinc-500 line-through"
+                  : "text-emerald-400"
               }`}
               title="开关曲谱内置合成音预览"
             >
@@ -596,8 +660,14 @@ export const TimelineDock: React.FC = () => {
               max={1.5}
               step={0.05}
               value={project.scoreSynthVolume}
-              onChange={(e) => updateMixerSettings({ scoreSynthVolume: Number(e.target.value) })}
-              className="w-14 h-1"
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                updateMixerSettings({
+                  scoreSynthVolume: v,
+                  ...(v > 0.02 && project.scoreSynthMuted ? { scoreSynthMuted: false } : {}),
+                });
+              }}
+              className="w-13 h-1"
             />
           </div>
 
@@ -619,9 +689,26 @@ export const TimelineDock: React.FC = () => {
               step={0.05}
               value={project.metronomeVolume}
               onChange={(e) => updateMixerSettings({ metronomeVolume: Number(e.target.value) })}
-              className="w-12 h-1"
+              className="w-11 h-1"
             />
           </div>
+
+          <button
+            onClick={() =>
+              updateVideoConfig({
+                countInMeasures: project.videoConfig.countInMeasures > 0 ? 0 : 1,
+              })
+            }
+            className={`px-2 py-1 rounded border text-[11px] flex items-center gap-1 whitespace-nowrap shrink-0 transition ${
+              project.videoConfig.countInMeasures > 0
+                ? "bg-indigo-500/20 border-indigo-400/40 text-indigo-300"
+                : "bg-[#0f131b] border-[#232938] text-zinc-400 hover:text-zinc-200"
+            }`}
+            title="开关播放前的 1 小节预备拍倒计时（编辑试听时关闭预备拍可立即出声）"
+          >
+            <Timer className="w-3 h-3 shrink-0" />
+            <span>{project.videoConfig.countInMeasures > 0 ? `预备拍${project.videoConfig.countInMeasures}` : "无预备拍"}</span>
+          </button>
         </div>
 
         {/* Right: Zoom, Auto-Follow & Add Audio Track */}

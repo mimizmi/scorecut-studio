@@ -14,6 +14,9 @@ let updater = null;
 let activePort = 18765;
 let activeDataDir = "";
 
+// Ensure WebAudio / media playback in the desktop editor never gets suspended by Chromium autoplay policy
+app.commandLine.appendSwitch("autoplay-policy", "no-user-gesture-required");
+
 function findFreePort(startPort) {
   return new Promise((resolve) => {
     const server = net.createServer();

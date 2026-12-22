@@ -61,6 +61,7 @@ interface StudioState {
 
   // Playback state
   isPlaying: boolean;
+  isStartingAudio: boolean;
   currentTimeSec: number;
   loopEnabled: boolean;
   pageOverride: number | null;
@@ -101,6 +102,7 @@ interface StudioState {
   // Playback
   setCurrentTimeSec: (sec: number) => void;
   togglePlay: () => Promise<void>;
+  playFromSelectedMeasure: () => Promise<void>;
   stopPlayback: () => void;
   seekTo: (sec: number) => void;
   seekToMeasure: (measureIndex: number) => void;
@@ -238,6 +240,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     future: [],
 
     isPlaying: false,
+    isStartingAudio: false,
     currentTimeSec: 0,
     loopEnabled: false,
     pageOverride: null,
@@ -297,7 +300,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
             trackId: proj.audioTracks[0]?.id ?? null,
           },
         });
-        void audioEngine.preloadAllTracks(proj.audioTracks);
+        // Prefetch raw audio bytes without creating a pre-gesture suspended AudioContext!
+        audioEngine.prefetchAllTrackBytes(proj.audioTracks);
       } catch (err) {
         set({ loading: false });
         get().showToast(`无法连接后端服务: ${err instanceof Error ? err.message : String(err)}`, "error");
@@ -338,7 +342,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
             trackId: proj.audioTracks[0]?.id ?? null,
           },
         });
-        void audioEngine.preloadAllTracks(proj.audioTracks);
+        audioEngine.prefetchAllTrackBytes(proj.audioTracks);
         get().showToast(`已打开项目「${proj.name}」`, "success");
       } catch (err) {
         set({ loading: false });
@@ -464,24 +468,100 @@ export const useStudioStore = create<StudioState>((set, get) => {
     setCurrentTimeSec: (sec) => set({ currentTimeSec: sec }),
 
     togglePlay: async () => {
-      const { isPlaying, project, currentTimeSec, loopEnabled } = get();
+      const { isPlaying, isStartingAudio, project, currentTimeSec, loopEnabled } = get();
       if (!project) return;
-      if (isPlaying) {
+      if (isPlaying || isStartingAudio) {
         audioEngine.stop();
-        set({ isPlaying: false });
+        set({ isPlaying: false, isStartingAudio: false });
         return;
       }
+
+      // Synchronously unlock AudioContext inside user click/Space gesture BEFORE any await!
+      audioEngine.unlockFromUserGesture();
+
+      // Check if all sound sources are muted/zero-volume and alert the user immediately
+      const anySolo = project.audioTracks.some((t) => t.solo);
+      const hasAudibleTrack = project.audioTracks.some(
+        (t) => !t.muted && (!anySolo || t.solo) && (t.volume ?? 1) > 0.01
+      );
+      const hasAudibleSynth =
+        !project.scoreSynthMuted &&
+        (project.scoreSynthVolume ?? 0.75) > 0.01 &&
+        project.score.parts.some((p) => !p.muted && (p.volume ?? 0.85) > 0.01);
+
+      if (!hasAudibleTrack && !hasAudibleSynth && !project.metronomeEnabled) {
+        get().showToast(
+          "提示：当前「曲谱合成音」和外部音轨均处于静音或 0 音量状态，请在底部控制栏开启音量！",
+          "info"
+        );
+      }
+
       const tl = buildProjectTimeline(project);
       const startFrom = currentTimeSec >= tl.totalDurationSec - 0.1 ? 0 : currentTimeSec;
-      set({ isPlaying: true, pageOverride: null, currentTimeSec: startFrom });
-      await audioEngine.start(project, startFrom, loopEnabled, () => {
-        set({ isPlaying: false, currentTimeSec: 0 });
-      });
+      set({ isStartingAudio: true, pageOverride: null, currentTimeSec: startFrom });
+
+      try {
+        const diag = await audioEngine.start(project, startFrom, loopEnabled, () => {
+          set({ isPlaying: false, isStartingAudio: false, currentTimeSec: 0 });
+        });
+        if (!diag) {
+          // Playback session was superseded or stopped while loading
+          return;
+        }
+        set({ isPlaying: true, isStartingAudio: false });
+
+        if (diag.failedTracks.length > 0) {
+          get().showToast(
+            `音轨加载失败（${diag.failedTracks.join("、")}），请检查音频文件是否损坏或重新导入`,
+            "error"
+          );
+        } else if (diag.contextState !== "running") {
+          get().showToast(
+            "浏览器/系统音频输出尚未激活，请再点击一次播放按钮或检查扬声器/耳机输出设备",
+            "error"
+          );
+        }
+      } catch (err) {
+        audioEngine.stop();
+        set({ isPlaying: false, isStartingAudio: false });
+        get().showToast(
+          `音频播放启动失败: ${err instanceof Error ? err.message : String(err)}`,
+          "error"
+        );
+      }
+    },
+
+    playFromSelectedMeasure: async () => {
+      const { project, selection, loopEnabled } = get();
+      if (!project) return;
+      audioEngine.unlockFromUserGesture();
+
+      const tl = buildProjectTimeline(project);
+      const stepIdx = Math.max(0, tl.firstStepByMeasure[selection.measureIndex] ?? 0);
+      const startFrom = tl.measureTimings[stepIdx]?.startSec ?? tl.countInSec;
+
+      audioEngine.stop();
+      set({ isStartingAudio: true, isPlaying: false, pageOverride: null, currentTimeSec: startFrom });
+
+      try {
+        const diag = await audioEngine.start(project, startFrom, loopEnabled, () => {
+          set({ isPlaying: false, isStartingAudio: false, currentTimeSec: 0 });
+        });
+        if (!diag) return;
+        set({ isPlaying: true, isStartingAudio: false });
+        if (diag.failedTracks.length > 0) {
+          get().showToast(`音轨解码失败：${diag.failedTracks.join("、")}`, "error");
+        }
+      } catch (err) {
+        audioEngine.stop();
+        set({ isPlaying: false, isStartingAudio: false });
+        get().showToast(`播放失败: ${err instanceof Error ? err.message : String(err)}`, "error");
+      }
     },
 
     stopPlayback: () => {
       audioEngine.stop();
-      set({ isPlaying: false, currentTimeSec: 0, pageOverride: null });
+      set({ isPlaying: false, isStartingAudio: false, currentTimeSec: 0, pageOverride: null });
     },
 
     seekTo: (sec) => {
@@ -1109,7 +1189,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       mutateProject((d) => {
         d.audioTracks.push(track);
       });
-      void audioEngine.preloadTrack(track);
+      void audioEngine.prefetchTrackBytes(track);
       set((s) => ({ selection: { ...s.selection, trackId: track.id } }));
 
       // Automatically diagnose whether the imported audio's tempo/onset differs from score!
