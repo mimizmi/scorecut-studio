@@ -195,10 +195,18 @@ export interface OmrResult {
 
 export interface SelectionState {
   measureIndex: number;
+  endMeasureIndex?: number | null;
   partId: string;
   staffIndex: number;
   eventId: string | null;
   trackId: string | null;
+}
+
+export interface PendingVoltaState {
+  numbers: string;
+  startIdx: number;
+  openRight: boolean;
+  autoRepeatEnd: boolean;
 }
 
 export interface ExportedVideoItem {

@@ -16,6 +16,7 @@ const DUR_CHIPS: Array<{ id: DurationName; label: string }> = [
 export const QuickInputPad: React.FC = () => {
   const project = useStudioStore((s) => s.project);
   const selection = useStudioStore((s) => s.selection);
+  const pendingVolta = useStudioStore((s) => s.pendingVolta);
   const inputOctave = useStudioStore((s) => s.inputOctave);
   const keyboardMode = useStudioStore((s) => s.keyboardMode);
   const activeDuration = useStudioStore((s) => s.activeDuration);
@@ -34,9 +35,20 @@ export const QuickInputPad: React.FC = () => {
   const addGraceNoteToSelected = useStudioStore((s) => s.addGraceNoteToSelected);
   const toggleMeasureRepeatStart = useStudioStore((s) => s.toggleMeasureRepeatStart);
   const toggleMeasureRepeatEnd = useStudioStore((s) => s.toggleMeasureRepeatEnd);
-  const applyVoltaEnding = useStudioStore((s) => s.applyVoltaEnding);
+  const startPendingVolta = useStudioStore((s) => s.startPendingVolta);
+  const cancelPendingVolta = useStudioStore((s) => s.cancelPendingVolta);
+  const applyVoltaRange = useStudioStore((s) => s.applyVoltaRange);
 
   if (!project) return null;
+
+  const selMin = Math.min(
+    selection.measureIndex,
+    selection.endMeasureIndex ?? selection.measureIndex
+  );
+  const selMax = Math.max(
+    selection.measureIndex,
+    selection.endMeasureIndex ?? selection.measureIndex
+  );
 
   const meta = getEffectiveMeasureMeta(project.score, selection.measureIndex);
   const tonicPc =
@@ -265,28 +277,74 @@ export const QuickInputPad: React.FC = () => {
         >
           :||
         </button>
-        <button
-          onClick={() => applyVoltaEnding(selection.measureIndex, "1", 1, false)}
-          className={`px-1.5 py-1 rounded border text-[11px] font-medium transition whitespace-nowrap ${
-            curMeasure?.ending?.numbers === "1"
-              ? "bg-amber-500/25 border-amber-500/50 text-amber-200"
-              : "bg-[#1b2235] border-[#2c3650] text-zinc-300 hover:bg-[#26304b]"
-          }`}
-          title="标记当前小节为 1 房子（可在右侧面板向右延长跨度）"
-        >
-          1房
-        </button>
-        <button
-          onClick={() => applyVoltaEnding(selection.measureIndex, "2", 1, true)}
-          className={`px-1.5 py-1 rounded border text-[11px] font-medium transition whitespace-nowrap ${
-            curMeasure?.ending?.numbers === "2"
-              ? "bg-amber-500/25 border-amber-500/50 text-amber-200"
-              : "bg-[#1b2235] border-[#2c3650] text-zinc-300 hover:bg-[#26304b]"
-          }`}
-          title="标记当前小节为 2 房子（可在右侧面板向右延长跨度）"
-        >
-          2房
-        </button>
+        {pendingVolta ? (
+          <>
+            <button
+              onClick={() =>
+                applyVoltaRange(
+                  pendingVolta.startIdx,
+                  selection.measureIndex,
+                  pendingVolta.numbers,
+                  pendingVolta.openRight,
+                  pendingVolta.autoRepeatEnd
+                )
+              }
+              className="px-2 py-1 rounded bg-amber-500 hover:bg-amber-400 text-black text-[11px] font-semibold transition whitespace-nowrap"
+              title={`将第 ${Math.min(pendingVolta.startIdx, selection.measureIndex) + 1}–${Math.max(pendingVolta.startIdx, selection.measureIndex) + 1} 小节整段框为 ${pendingVolta.numbers} 房子`}
+            >
+              设M{selection.measureIndex + 1}为{pendingVolta.numbers}房尾]
+            </button>
+            <button
+              onClick={cancelPendingVolta}
+              className="px-1.5 py-1 rounded bg-[#1b2235] hover:bg-rose-600/30 border border-amber-500/40 text-amber-200 text-[11px]"
+              title="取消房子起止框选 (Esc)"
+            >
+              ×
+            </button>
+          </>
+        ) : selMax > selMin ? (
+          <>
+            <button
+              onClick={() => applyVoltaRange(selMin, selMax, "1", false, true)}
+              className="px-1.5 py-1 rounded border bg-amber-500/25 border-amber-400/60 text-amber-200 hover:bg-amber-500/40 text-[11px] font-medium transition whitespace-nowrap"
+              title={`框住已选 M${selMin + 1}–M${selMax + 1} 设为 1 房子（附末尾 :||）`}
+            >
+              1房[M{selMin + 1}–{selMax + 1}]
+            </button>
+            <button
+              onClick={() => applyVoltaRange(selMin, selMax, "2", true, false)}
+              className="px-1.5 py-1 rounded border bg-amber-500/25 border-amber-400/60 text-amber-200 hover:bg-amber-500/40 text-[11px] font-medium transition whitespace-nowrap"
+              title={`框住已选 M${selMin + 1}–M${selMax + 1} 设为 2 房子`}
+            >
+              2房[M{selMin + 1}–{selMax + 1}]
+            </button>
+          </>
+        ) : (
+          <>
+            <button
+              onClick={() => startPendingVolta(selection.measureIndex, "1", false, true)}
+              className={`px-1.5 py-1 rounded border text-[11px] font-medium transition whitespace-nowrap ${
+                curMeasure?.ending?.numbers === "1"
+                  ? "bg-amber-500/25 border-amber-500/50 text-amber-200"
+                  : "bg-[#1b2235] border-[#2c3650] text-zinc-300 hover:bg-[#26304b]"
+              }`}
+              title="设当前小节为 1 房子开头 [，随后直接点击谱面上的结尾小节即可整段框住"
+            >
+              1房[
+            </button>
+            <button
+              onClick={() => startPendingVolta(selection.measureIndex, "2", true, false)}
+              className={`px-1.5 py-1 rounded border text-[11px] font-medium transition whitespace-nowrap ${
+                curMeasure?.ending?.numbers === "2"
+                  ? "bg-amber-500/25 border-amber-500/50 text-amber-200"
+                  : "bg-[#1b2235] border-[#2c3650] text-zinc-300 hover:bg-[#26304b]"
+              }`}
+              title="设当前小节为 2 房子开头 [，随后直接点击谱面上的结尾小节即可整段框住"
+            >
+              2房[
+            </button>
+          </>
+        )}
       </div>
     </div>
   );

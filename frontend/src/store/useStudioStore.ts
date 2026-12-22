@@ -20,6 +20,7 @@ import type {
   InstrumentType,
   Measure,
   NavJumpType,
+  PendingVoltaState,
   Pitch,
   ProjectData,
   ProjectSummary,
@@ -66,6 +67,7 @@ interface StudioState {
   activeDots: 0 | 1 | 2;
   activeAccidental: -1 | 0 | 1;
   selection: SelectionState;
+  pendingVolta: PendingVoltaState | null;
 
   // Actions
   showToast: (message: string, type?: ToastState["type"]) => void;
@@ -133,6 +135,20 @@ interface StudioState {
   // Repeat / Volta / Navigation / Structural Markers
   toggleMeasureRepeatStart: (index: number) => void;
   toggleMeasureRepeatEnd: (index: number) => void;
+  startPendingVolta: (
+    startIdx: number,
+    numbers: string,
+    openRight?: boolean,
+    autoRepeatEnd?: boolean
+  ) => void;
+  cancelPendingVolta: () => void;
+  applyVoltaRange: (
+    startIdx: number,
+    endIdx: number,
+    numbers: string,
+    openRight?: boolean,
+    autoRepeatEnd?: boolean
+  ) => void;
   applyVoltaEnding: (startIdx: number, numbers: string, span?: number, openRight?: boolean) => void;
   extendVoltaEnding: (index: number, delta: -1 | 1) => void;
   clearVoltaEnding: (index: number) => void;
@@ -207,8 +223,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
     activeDuration: "quarter",
     activeDots: 0,
     activeAccidental: 0,
+    pendingVolta: null,
     selection: {
       measureIndex: 0,
+      endMeasureIndex: null,
       partId: "part_piano",
       staffIndex: 0,
       eventId: null,
@@ -240,8 +258,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
           future: [],
           currentTimeSec: 0,
           pageOverride: null,
+          pendingVolta: null,
           selection: {
             measureIndex: 0,
+            endMeasureIndex: null,
             partId: firstPart,
             staffIndex: 0,
             eventId: firstEv,
@@ -279,8 +299,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
           future: [],
           currentTimeSec: 0,
           pageOverride: null,
+          pendingVolta: null,
           selection: {
             measureIndex: 0,
+            endMeasureIndex: null,
             partId: firstPart,
             staffIndex: 0,
             eventId: firstEv,
@@ -311,8 +333,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
           future: [],
           currentTimeSec: 0,
           pageOverride: null,
+          pendingVolta: null,
           selection: {
             measureIndex: 0,
+            endMeasureIndex: null,
             partId: firstPart,
             staffIndex: 0,
             eventId: firstEv,
@@ -548,18 +572,32 @@ export const useStudioStore = create<StudioState>((set, get) => {
       set({
         selection: {
           measureIndex: 0,
+          endMeasureIndex: null,
           partId: firstPart,
           staffIndex: 0,
           eventId: firstEv,
           trackId: get().selection.trackId,
         },
+        pendingVolta: null,
       });
       if (label) get().showToast(label, "success");
     },
 
     handleCanvasClick: (hit, shiftKey) => {
-      const { toolMode, activeDuration, activeDots, activeAccidental, project } = get();
+      const { toolMode, activeDuration, activeDots, activeAccidental, project, pendingVolta } = get();
       if (!project) return;
+
+      // Interactive 2-click Volta framing: clicking any measure finishes [startIdx .. hit.measureIndex]!
+      if (pendingVolta) {
+        get().applyVoltaRange(
+          pendingVolta.startIdx,
+          hit.measureIndex,
+          pendingVolta.numbers,
+          pendingVolta.openRight,
+          pendingVolta.autoRepeatEnd
+        );
+        return;
+      }
 
       const pitchToUse: Pitch = {
         step: hit.clickedPitch.step,
@@ -568,19 +606,23 @@ export const useStudioStore = create<StudioState>((set, get) => {
       };
 
       if (toolMode === "select") {
-        set((s) => ({
-          selection: {
-            ...s.selection,
-            measureIndex: hit.measureIndex,
-            partId: hit.partId,
-            staffIndex: hit.staffIndex,
-            eventId: hit.eventId,
-          },
-        }));
+        set((s) => {
+          const isRangeSelect = shiftKey && s.selection.measureIndex !== hit.measureIndex;
+          return {
+            selection: {
+              ...s.selection,
+              measureIndex: isRangeSelect ? s.selection.measureIndex : hit.measureIndex,
+              endMeasureIndex: isRangeSelect ? hit.measureIndex : null,
+              partId: hit.partId,
+              staffIndex: hit.staffIndex,
+              eventId: isRangeSelect ? null : hit.eventId,
+            },
+          };
+        });
         // Audition clicked note
         const m = project.score.measures[hit.measureIndex];
         const ev = m?.staves[hit.staffKey]?.events.find((e) => e.id === hit.eventId);
-        if (ev && ev.type === "note" && ev.pitches.length > 0) {
+        if (!shiftKey && ev && ev.type === "note" && ev.pitches.length > 0) {
           ev.pitches.forEach((p) => audioEngine.auditionPitch(p, 0.36));
         }
         return;
@@ -1200,12 +1242,109 @@ export const useStudioStore = create<StudioState>((set, get) => {
       });
     },
 
-    applyVoltaEnding: (startIdx, numbers, span = 1, openRight = false) => {
+    startPendingVolta: (startIdx, numbers, openRight, autoRepeatEnd) => {
+      const proj = get().project;
+      if (!proj) return;
+      const n = proj.score.measures.length;
+      if (n === 0) return;
+      const s = Math.max(0, Math.min(n - 1, startIdx));
+      const label = numbers.trim() || "1";
+      const isSecond = label === "2" || label === "3";
+      set((st) => ({
+        pendingVolta: {
+          numbers: label,
+          startIdx: s,
+          openRight: openRight ?? isSecond,
+          autoRepeatEnd: autoRepeatEnd ?? !isSecond,
+        },
+        selection: {
+          ...st.selection,
+          measureIndex: s,
+          endMeasureIndex: null,
+        },
+      }));
+      get().showToast(
+        `已定 ${label}房子开头：第 ${s + 1} 小节 → 请点击谱面上的结尾小节整段框住（Esc 取消）`,
+        "info"
+      );
+    },
+
+    cancelPendingVolta: () => {
+      if (get().pendingVolta) {
+        set({ pendingVolta: null });
+        get().showToast("已取消房子起止框选", "info");
+      }
+    },
+
+    applyVoltaRange: (startIdx, endIdx, numbers, openRight, autoRepeatEnd = false) => {
+      let sNorm = 0;
+      let eNorm = 0;
+      const label = numbers.trim() || "1";
+      const finalOpenRight = openRight ?? (label === "2" || label === "3");
+
       mutateProject((d) => {
         const n = d.score.measures.length;
-        const s = Math.max(0, Math.min(n - 1, startIdx));
-        const e = Math.max(s, Math.min(n - 1, s + Math.max(1, span) - 1));
-        const label = numbers.trim() || "1";
+        if (n === 0) return;
+        const a = Math.max(0, Math.min(n - 1, startIdx));
+        const b = Math.max(0, Math.min(n - 1, endIdx));
+        const s = Math.min(a, b);
+        const e = Math.max(a, b);
+        sNorm = s;
+        eNorm = e;
+
+        // Heal any existing overlapping volta spans so no orphaned "middle"/"end" fragments remain
+        const existingSpans = resolveVoltaSpans(d.score.measures);
+        for (const sp of existingSpans) {
+          if (sp.endIdx < s || sp.startIdx > e) continue;
+
+          // If extending/re-framing a span whose old endIdx is now interior (s <= sp.endIdx < e),
+          // and autoRepeatEnd is moving `:||` to the new end `e`, clear the old interior `:||`
+          if (autoRepeatEnd && sp.endIdx >= s && sp.endIdx < e) {
+            const oldEndM = d.score.measures[sp.endIdx];
+            if (oldEndM && (oldEndM.repeatEnd || oldEndM.barline === "repeat-end")) {
+              oldEndM.repeatEnd = false;
+              oldEndM.barline = oldEndM.repeatStart ? "repeat-start" : "normal";
+            }
+          }
+
+          if (sp.startIdx < s) {
+            const leftEnd = s - 1;
+            for (let i = sp.startIdx; i <= leftEnd; i++) {
+              const pos =
+                sp.startIdx === leftEnd
+                  ? "single"
+                  : i === sp.startIdx
+                    ? "start"
+                    : i === leftEnd
+                      ? "end"
+                      : "middle";
+              d.score.measures[i].ending = {
+                numbers: sp.numbers,
+                position: pos,
+                openRight: false,
+              };
+            }
+          }
+          if (sp.endIdx > e) {
+            const rightStart = e + 1;
+            for (let i = rightStart; i <= sp.endIdx; i++) {
+              const pos =
+                rightStart === sp.endIdx
+                  ? "single"
+                  : i === rightStart
+                    ? "start"
+                    : i === sp.endIdx
+                      ? "end"
+                      : "middle";
+              d.score.measures[i].ending = {
+                numbers: sp.numbers,
+                position: pos,
+                openRight: i === sp.endIdx ? sp.openRight : false,
+              };
+            }
+          }
+        }
+
         for (let i = s; i <= e; i++) {
           let position: "single" | "start" | "middle" | "end" = "single";
           if (s === e) position = "single";
@@ -1215,11 +1354,45 @@ export const useStudioStore = create<StudioState>((set, get) => {
           d.score.measures[i].ending = {
             numbers: label,
             position,
-            openRight: i === e ? openRight : false,
+            openRight: i === e ? finalOpenRight : false,
           };
         }
+
+        if (autoRepeatEnd) {
+          const endM = d.score.measures[e];
+          if (endM) {
+            endM.repeatEnd = true;
+            endM.barline = "repeat-end";
+            if (!endM.repeatTimes || endM.repeatTimes < 2) endM.repeatTimes = 2;
+          }
+        }
       });
-      get().showToast(`已在第 ${startIdx + 1} 小节设置 ${numbers} 房子`, "success");
+
+      set((st) => ({
+        pendingVolta: null,
+        selection: {
+          ...st.selection,
+          measureIndex: sNorm,
+          endMeasureIndex: eNorm > sNorm ? eNorm : null,
+        },
+      }));
+
+      if (sNorm === eNorm) {
+        get().showToast(
+          `已在第 ${sNorm + 1} 小节设置 ${label} 房子${autoRepeatEnd ? "（含 :||）" : ""}`,
+          "success"
+        );
+      } else {
+        get().showToast(
+          `已整段框住第 ${sNorm + 1}–${eNorm + 1} 小节（共 ${eNorm - sNorm + 1} 小节）为 ${label} 房子${autoRepeatEnd ? "（末尾已加 :||）" : ""}`,
+          "success"
+        );
+      }
+    },
+
+    applyVoltaEnding: (startIdx, numbers, span = 1, openRight = false) => {
+      const endIdx = startIdx + Math.max(1, span) - 1;
+      get().applyVoltaRange(startIdx, endIdx, numbers, openRight, false);
     },
 
     extendVoltaEnding: (index, delta) => {

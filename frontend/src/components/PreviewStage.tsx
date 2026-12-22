@@ -19,7 +19,12 @@ import { audioEngine } from "../engine/audioEngine";
 import { formatPitchLabel } from "../engine/musicTheory";
 import { computeScoreLayout, getResolutionSize } from "../engine/scoreLayout";
 import { hitTestScoreCanvas, renderScoreFrame, type CanvasHitResult } from "../engine/scoreRenderer";
-import { buildProjectTimeline, hasRepeatEnd, hasRepeatStart } from "../engine/timingEngine";
+import {
+  buildProjectTimeline,
+  hasRepeatEnd,
+  hasRepeatStart,
+  resolveVoltaSpans,
+} from "../engine/timingEngine";
 import { useStudioStore } from "../store/useStudioStore";
 import type { Pitch } from "../types/project";
 
@@ -35,6 +40,7 @@ export const PreviewStage: React.FC = () => {
   const currentTimeSec = useStudioStore((s) => s.currentTimeSec);
   const pageOverride = useStudioStore((s) => s.pageOverride);
   const selection = useStudioStore((s) => s.selection);
+  const pendingVolta = useStudioStore((s) => s.pendingVolta);
   const toolMode = useStudioStore((s) => s.toolMode);
   const showRefOverlay = useStudioStore((s) => s.showRefOverlay);
 
@@ -47,6 +53,9 @@ export const PreviewStage: React.FC = () => {
   const updateVideoConfig = useStudioStore((s) => s.updateVideoConfig);
   const toggleMeasureRepeatStart = useStudioStore((s) => s.toggleMeasureRepeatStart);
   const toggleMeasureRepeatEnd = useStudioStore((s) => s.toggleMeasureRepeatEnd);
+  const startPendingVolta = useStudioStore((s) => s.startPendingVolta);
+  const cancelPendingVolta = useStudioStore((s) => s.cancelPendingVolta);
+  const applyVoltaRange = useStudioStore((s) => s.applyVoltaRange);
   const applyVoltaEnding = useStudioStore((s) => s.applyVoltaEnding);
   const extendVoltaEnding = useStudioStore((s) => s.extendVoltaEnding);
   const clearVoltaEnding = useStudioStore((s) => s.clearVoltaEnding);
@@ -65,6 +74,7 @@ export const PreviewStage: React.FC = () => {
   const [refPageIdx, setRefPageIdx] = useState(0);
   const [refZoom, setRefZoom] = useState(1);
   const [ctxMenu, setCtxMenu] = useState<ContextMenuState | null>(null);
+  const [hoverMeasureIdx, setHoverMeasureIdx] = useState<number | null>(null);
   const [hoverGhost, setHoverGhost] = useState<{
     measureIndex: number;
     staffKey: string;
@@ -199,6 +209,14 @@ export const PreviewStage: React.FC = () => {
         scrollYOverride: !isPlaying ? scrollYOverride : null,
         editorSelection: selection,
         showEditorChrome: !isPlaying,
+        pendingVoltaPreview:
+          !isPlaying && pendingVolta
+            ? {
+                numbers: pendingVolta.numbers,
+                startIdx: pendingVolta.startIdx,
+                hoverEndIdx: hoverMeasureIdx,
+              }
+            : null,
         hoverGhost: !isPlaying && toolMode === "insert-note" ? hoverGhost : null,
       });
       ctx.restore();
@@ -232,6 +250,8 @@ export const PreviewStage: React.FC = () => {
     pageOverride,
     scrollYOverride,
     selection,
+    pendingVolta,
+    hoverMeasureIdx,
     toolMode,
     hoverGhost,
     fontsLoaded,
@@ -262,7 +282,20 @@ export const PreviewStage: React.FC = () => {
   };
 
   const onCanvasMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!layout || isPlaying || toolMode !== "insert-note") {
+    if (!layout || isPlaying) {
+      if (hoverGhost) setHoverGhost(null);
+      if (hoverMeasureIdx !== null) setHoverMeasureIdx(null);
+      return;
+    }
+    if (pendingVolta) {
+      const hit = hitTest(e);
+      const nextM = hit ? hit.measureIndex : null;
+      if (nextM !== hoverMeasureIdx) setHoverMeasureIdx(nextM);
+      if (hoverGhost) setHoverGhost(null);
+      return;
+    }
+    if (hoverMeasureIdx !== null) setHoverMeasureIdx(null);
+    if (toolMode !== "insert-note") {
       if (hoverGhost) setHoverGhost(null);
       return;
     }
@@ -301,14 +334,27 @@ export const PreviewStage: React.FC = () => {
     e.preventDefault();
     const hit = hitTest(e);
     if (!hit) return;
-    setSelection({
-      measureIndex: hit.measureIndex,
-      partId: hit.partId,
-      staffIndex: hit.staffIndex,
-      eventId: hit.eventId,
-    });
-    const clampedX = Math.min(window.innerWidth - 210, Math.max(8, e.clientX));
-    const clampedY = Math.min(window.innerHeight - 360, Math.max(8, e.clientY));
+    const curMin = Math.min(
+      selection.measureIndex,
+      selection.endMeasureIndex ?? selection.measureIndex
+    );
+    const curMax = Math.max(
+      selection.measureIndex,
+      selection.endMeasureIndex ?? selection.measureIndex
+    );
+    const keepRange =
+      curMax > curMin && hit.measureIndex >= curMin && hit.measureIndex <= curMax;
+    if (!keepRange) {
+      setSelection({
+        measureIndex: hit.measureIndex,
+        endMeasureIndex: null,
+        partId: hit.partId,
+        staffIndex: hit.staffIndex,
+        eventId: hit.eventId,
+      });
+    }
+    const clampedX = Math.min(window.innerWidth - 235, Math.max(8, e.clientX));
+    const clampedY = Math.min(window.innerHeight - 400, Math.max(8, e.clientY));
     setCtxMenu({ x: clampedX, y: clampedY, hit });
   };
 
@@ -324,9 +370,60 @@ export const PreviewStage: React.FC = () => {
   const totalPages = Math.max(1, layout.pages.length);
   const isPortrait = resSize.height > resSize.width;
   const ctxMeasure = ctxMenu ? project.score.measures[ctxMenu.hit.measureIndex] : null;
+  const selMin = Math.min(
+    selection.measureIndex,
+    selection.endMeasureIndex ?? selection.measureIndex
+  );
+  const selMax = Math.max(
+    selection.measureIndex,
+    selection.endMeasureIndex ?? selection.measureIndex
+  );
+  const voltaSpans = resolveVoltaSpans(project.score.measures);
+  const precedingVoltaForCtx = ctxMenu
+    ? [...voltaSpans]
+        .reverse()
+        .find((sp) => sp.startIdx < ctxMenu.hit.measureIndex && sp.endIdx < ctxMenu.hit.measureIndex)
+    : null;
 
   return (
     <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-[#0a0c12] relative">
+      {/* Interactive Pending Volta Framing Banner */}
+      {pendingVolta && !isPlaying && (
+        <div className="absolute top-2.5 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-lg bg-amber-950/95 border border-amber-400/70 shadow-xl flex items-center gap-2.5 text-xs text-amber-100">
+          <span className="font-semibold text-amber-300">
+            正在框选 {pendingVolta.numbers}房子
+          </span>
+          <span>
+            开头：第 <b>{pendingVolta.startIdx + 1}</b> 小节 → 请直接左键点击谱面上的<b>结尾小节</b>整段框住
+            {hoverMeasureIdx !== null && (
+              <span className="ml-1.5 text-amber-300 font-mono">
+                (预览 M{Math.min(pendingVolta.startIdx, hoverMeasureIdx) + 1}–M
+                {Math.max(pendingVolta.startIdx, hoverMeasureIdx) + 1})
+              </span>
+            )}
+          </span>
+          <button
+            onClick={() =>
+              applyVoltaRange(
+                pendingVolta.startIdx,
+                selection.measureIndex,
+                pendingVolta.numbers,
+                pendingVolta.openRight,
+                pendingVolta.autoRepeatEnd
+              )
+            }
+            className="px-2 py-0.5 rounded bg-amber-500 hover:bg-amber-400 text-black font-semibold text-[11px] whitespace-nowrap"
+          >
+            设 M{selection.measureIndex + 1} 为结尾 ]
+          </button>
+          <button
+            onClick={cancelPendingVolta}
+            className="px-2 py-0.5 rounded bg-black/40 hover:bg-black/60 border border-amber-400/40 text-amber-200 text-[11px] whitespace-nowrap"
+          >
+            取消 (Esc)
+          </button>
+        </div>
+      )}
       {/* Main Viewport: Optional Reference Image Side-by-Side Drawer + Score Canvas */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {showRefOverlay && refImages.length > 0 && (
@@ -413,16 +510,21 @@ export const PreviewStage: React.FC = () => {
             <canvas
               ref={canvasRef}
               onMouseMove={onCanvasMouseMove}
-              onMouseLeave={() => setHoverGhost(null)}
+              onMouseLeave={() => {
+                setHoverGhost(null);
+                setHoverMeasureIdx(null);
+              }}
               onMouseDown={onCanvasMouseDown}
               onDoubleClick={onCanvasDoubleClick}
               onContextMenu={onCanvasContextMenu}
               className={`w-full h-full block ${
-                toolMode === "insert-note"
+                pendingVolta
                   ? "cursor-crosshair"
-                  : toolMode === "insert-rest"
-                    ? "cursor-cell"
-                    : "cursor-pointer"
+                  : toolMode === "insert-note"
+                    ? "cursor-crosshair"
+                    : toolMode === "insert-rest"
+                      ? "cursor-cell"
+                      : "cursor-pointer"
               }`}
             />
 
@@ -437,36 +539,36 @@ export const PreviewStage: React.FC = () => {
       </div>
 
       {/* Stage Monitor Status Footer */}
-      <div className="h-8 shrink-0 bg-[#12151e] border-t border-[#202636] px-3 flex items-center justify-between text-[11px] text-zinc-400 select-none">
-        <div className="flex items-center gap-3">
-          <span className="px-1.5 py-0.5 rounded bg-[#1b2030] text-zinc-300 font-mono">
+      <div className="h-8 shrink-0 bg-[#12151e] border-t border-[#202636] px-3 flex items-center justify-between gap-2 overflow-x-auto whitespace-nowrap text-[11px] text-zinc-400 select-none">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <span className="px-1.5 py-0.5 rounded bg-[#1b2030] text-zinc-300 font-mono whitespace-nowrap">
             {project.videoConfig.resolution} · {project.videoConfig.fps}fps
           </span>
 
           {/* Layout Mode Quick Switch */}
-          <div className="flex items-center gap-1 bg-[#0d1017] p-0.5 rounded border border-[#232938]">
+          <div className="flex items-center gap-1 bg-[#0d1017] p-0.5 rounded border border-[#232938] shrink-0">
             <button
               onClick={() => updateVideoConfig({ layoutMode: "page-flip" })}
-              className={`flex items-center gap-1 px-2 py-0.5 rounded text-[11px] transition ${
+              className={`flex items-center gap-1 px-2 py-0.5 rounded text-[11px] whitespace-nowrap transition ${
                 !isVerticalScroll
                   ? "bg-[#242c40] text-blue-300 font-medium"
                   : "text-zinc-500 hover:text-zinc-300"
               }`}
               title="翻页高亮模式（整页静态呈现，适合演奏者看谱）"
             >
-              <LayoutGrid className="w-3 h-3" />
+              <LayoutGrid className="w-3 h-3 shrink-0" />
               翻页高亮
             </button>
             <button
               onClick={() => updateVideoConfig({ layoutMode: "vertical-scroll" })}
-              className={`flex items-center gap-1 px-2 py-0.5 rounded text-[11px] transition ${
+              className={`flex items-center gap-1 px-2 py-0.5 rounded text-[11px] whitespace-nowrap transition ${
                 isVerticalScroll
                   ? "bg-[#242c40] text-blue-300 font-medium"
                   : "text-zinc-500 hover:text-zinc-300"
               }`}
               title="纵向平滑滚动模式（随演奏行向下滚动，反复时自动平滑回跳）"
             >
-              <Rows3 className="w-3 h-3" />
+              <Rows3 className="w-3 h-3 shrink-0" />
               纵向滚动
             </button>
           </div>
@@ -577,24 +679,128 @@ export const PreviewStage: React.FC = () => {
             <span>反复终点 :||</span>
             {hasRepeatEnd(ctxMeasure) && <span className="text-purple-400 text-[10px]">已开</span>}
           </button>
-          <div className="px-2 py-1 grid grid-cols-2 gap-1">
+          {/* Volta Start-to-End Framing Actions */}
+          {pendingVolta && (
+            <div className="px-2 py-1 space-y-1 bg-amber-950/40 border-y border-amber-500/30">
+              <button
+                onClick={() => {
+                  applyVoltaRange(
+                    pendingVolta.startIdx,
+                    ctxMenu.hit.measureIndex,
+                    pendingVolta.numbers,
+                    pendingVolta.openRight,
+                    pendingVolta.autoRepeatEnd
+                  );
+                  setCtxMenu(null);
+                }}
+                className="w-full px-2 py-1.5 rounded bg-amber-500 hover:bg-amber-400 text-black font-semibold text-[11px] text-center"
+              >
+                设为 {pendingVolta.numbers}房子结尾 ]（框住 M
+                {Math.min(pendingVolta.startIdx, ctxMenu.hit.measureIndex) + 1}–M
+                {Math.max(pendingVolta.startIdx, ctxMenu.hit.measureIndex) + 1}）
+              </button>
+              <button
+                onClick={() => {
+                  cancelPendingVolta();
+                  setCtxMenu(null);
+                }}
+                className="w-full px-2 py-0.5 rounded bg-[#21283b] hover:bg-[#2b344d] text-[10px] text-zinc-300"
+              >
+                取消房子框选
+              </button>
+            </div>
+          )}
+
+          {selMax > selMin &&
+            ctxMenu.hit.measureIndex >= selMin &&
+            ctxMenu.hit.measureIndex <= selMax && (
+              <div className="px-2 py-1 grid grid-cols-2 gap-1 bg-blue-950/35 border-y border-blue-500/25">
+                <button
+                  onClick={() => {
+                    applyVoltaRange(selMin, selMax, "1", false, true);
+                    setCtxMenu(null);
+                  }}
+                  className="px-2 py-1 rounded bg-amber-500/25 hover:bg-amber-500/40 border border-amber-400/50 text-amber-200 text-[10px] font-medium"
+                >
+                  框选 M{selMin + 1}–{selMax + 1} 设1房
+                </button>
+                <button
+                  onClick={() => {
+                    applyVoltaRange(selMin, selMax, "2", true, false);
+                    setCtxMenu(null);
+                  }}
+                  className="px-2 py-1 rounded bg-amber-500/25 hover:bg-amber-500/40 border border-amber-400/50 text-amber-200 text-[10px] font-medium"
+                >
+                  框选 M{selMin + 1}–{selMax + 1} 设2房
+                </button>
+              </div>
+            )}
+
+          <div className="px-2 pt-1 pb-0.5 grid grid-cols-2 gap-1">
+            <button
+              onClick={() => {
+                startPendingVolta(ctxMenu.hit.measureIndex, "1", false, true);
+                setCtxMenu(null);
+              }}
+              className="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-amber-200 text-[11px] font-medium"
+              title="以此小节作为 1 房子开头，接着点击结尾小节一键整段框住"
+            >
+              1房子：设开头 [
+            </button>
+            <button
+              onClick={() => {
+                startPendingVolta(ctxMenu.hit.measureIndex, "2", true, false);
+                setCtxMenu(null);
+              }}
+              className="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/35 border border-amber-500/40 text-amber-200 text-[11px] font-medium"
+              title="以此小节作为 2 房子开头，接着点击结尾小节一键整段框住"
+            >
+              2房子：设开头 [
+            </button>
+          </div>
+
+          {precedingVoltaForCtx && !pendingVolta && (
+            <div className="px-2 py-0.5">
+              <button
+                onClick={() => {
+                  const isFirst =
+                    precedingVoltaForCtx.numbers === "1" ||
+                    precedingVoltaForCtx.numbers === "1,2";
+                  applyVoltaRange(
+                    precedingVoltaForCtx.startIdx,
+                    ctxMenu.hit.measureIndex,
+                    precedingVoltaForCtx.numbers,
+                    precedingVoltaForCtx.openRight,
+                    isFirst
+                  );
+                  setCtxMenu(null);
+                }}
+                className="w-full px-2 py-1 rounded bg-[#21283b] hover:bg-amber-600/35 border border-amber-500/30 text-amber-200 text-[10px]"
+              >
+                {precedingVoltaForCtx.numbers}房子结尾至此 ]（框住 M
+                {precedingVoltaForCtx.startIdx + 1}–M{ctxMenu.hit.measureIndex + 1}）
+              </button>
+            </div>
+          )}
+
+          <div className="px-2 py-0.5 grid grid-cols-2 gap-1">
             <button
               onClick={() => {
                 applyVoltaEnding(ctxMenu.hit.measureIndex, "1", 1, false);
                 setCtxMenu(null);
               }}
-              className="px-2 py-1 rounded bg-[#21283b] hover:bg-amber-600/40 text-[11px]"
+              className="px-2 py-1 rounded bg-[#21283b] hover:bg-amber-600/40 text-[10px] text-zinc-300"
             >
-              设为 1房子
+              单小节 1房子
             </button>
             <button
               onClick={() => {
                 applyVoltaEnding(ctxMenu.hit.measureIndex, "2", 1, true);
                 setCtxMenu(null);
               }}
-              className="px-2 py-1 rounded bg-[#21283b] hover:bg-amber-600/40 text-[11px]"
+              className="px-2 py-1 rounded bg-[#21283b] hover:bg-amber-600/40 text-[10px] text-zinc-300"
             >
-              设为 2房子
+              单小节 2房子
             </button>
           </div>
           {ctxMeasure.ending && (

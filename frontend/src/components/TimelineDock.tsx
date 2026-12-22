@@ -1,8 +1,12 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   AudioWaveform,
+  ChevronLeft,
+  ChevronRight,
+  Crosshair,
   Magnet,
+  Maximize2,
   Music2,
   Pause,
   Pin,
@@ -36,12 +40,15 @@ const WaveformCanvas: React.FC<WaveformCanvasProps> = ({ track, widthPx, heightP
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const rawDpr = Math.min(2, window.devicePixelRatio || 1);
     const w = Math.max(20, Math.round(widthPx));
     const h = Math.max(20, Math.round(heightPx));
-    canvas.width = w * dpr;
-    canvas.height = h * dpr;
-    ctx.scale(dpr, dpr);
+    // Guard against Chromium 32,767px canvas backing store limit on very long zoomed-in audio tracks
+    const maxCanvasBackingPx = 16384;
+    const dpr = Math.max(0.25, Math.min(rawDpr, maxCanvasBackingPx / w));
+    canvas.width = Math.max(1, Math.round(w * dpr));
+    canvas.height = Math.max(1, Math.round(h * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
     const peaks = track.analysis?.peaks ?? [];
@@ -110,10 +117,18 @@ export const TimelineDock: React.FC = () => {
   const showToast = useStudioStore((s) => s.showToast);
 
   const [pxPerSec, setPxPerSec] = useState(56);
+  const [autoFollow, setAutoFollow] = useState(true);
+  const [isGrabbingPan, setIsGrabbingPan] = useState(false);
+  const [viewportInfo, setViewportInfo] = useState({ scrollLeft: 0, clientWidth: 900 });
   const [uploadingAudio, setUploadingAudio] = useState(false);
   const [busyTrackId, setBusyTrackId] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const scrollAreaRef = useRef<HTMLDivElement | null>(null);
+  const leftHeadersRef = useRef<HTMLDivElement | null>(null);
+  const overviewBarRef = useRef<HTMLDivElement | null>(null);
+  const pxPerSecRef = useRef(pxPerSec);
+  pxPerSecRef.current = pxPerSec;
+  const prevTimeRef = useRef(currentTimeSec);
 
   const timeline = useMemo(() => {
     if (!project) return null;
@@ -125,13 +140,195 @@ export const TimelineDock: React.FC = () => {
     return locatePlayhead(timeline, currentTimeSec);
   }, [timeline, currentTimeSec]);
 
+  const totalSec = timeline ? Math.max(12, timeline.totalDurationSec + 4) : 16;
+  const timelineWidthPx = Math.max(820, Math.round(totalSec * pxPerSec));
+
+  const syncViewportState = useCallback(() => {
+    const el = scrollAreaRef.current;
+    if (!el) return;
+    setViewportInfo((prev) => {
+      if (
+        Math.abs(prev.scrollLeft - el.scrollLeft) < 1 &&
+        Math.abs(prev.clientWidth - el.clientWidth) < 1
+      ) {
+        return prev;
+      }
+      return { scrollLeft: el.scrollLeft, clientWidth: Math.max(1, el.clientWidth) };
+    });
+    if (leftHeadersRef.current && leftHeadersRef.current.scrollTop !== el.scrollTop) {
+      leftHeadersRef.current.scrollTop = el.scrollTop;
+    }
+  }, []);
+
+  // Track container resize so mini-map viewport lens stays accurate
+  useEffect(() => {
+    const el = scrollAreaRef.current;
+    if (!el) return;
+    syncViewportState();
+    const ro = new ResizeObserver(() => syncViewportState());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [syncViewportState, timelineWidthPx, project?.id]);
+
+  // Native wheel handler on timeline lanes:
+  // - Standard vertical mouse wheel pans horizontally smoothly!
+  // - Ctrl/Cmd + Wheel zooms pxPerSec anchored under mouse cursor!
+  useEffect(() => {
+    const el = scrollAreaRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const rect = el.getBoundingClientRect();
+        const cursorX = e.clientX - rect.left;
+        const curPx = pxPerSecRef.current;
+        const anchorSec = (el.scrollLeft + cursorX) / Math.max(1, curPx);
+        const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+        const nextPx = Math.max(4, Math.min(160, Math.round(curPx * factor * 10) / 10));
+        setPxPerSec(nextPx);
+        window.requestAnimationFrame(() => {
+          if (scrollAreaRef.current) {
+            scrollAreaRef.current.scrollLeft = Math.max(0, anchorSec * nextPx - cursorX);
+            syncViewportState();
+          }
+        });
+        return;
+      }
+
+      // Hold Alt to force vertical track scrolling when many audio tracks exist
+      if (e.altKey) return;
+
+      const hasHorizOverflow = el.scrollWidth > el.clientWidth + 2;
+      if (!hasHorizOverflow) return;
+
+      // Convert standard vertical mouse wheel (deltaY) or horizontal swipe (deltaX) into horizontal pan
+      const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+      if (Math.abs(delta) > 0.1) {
+        e.preventDefault();
+        el.scrollLeft += delta;
+        syncViewportState();
+      }
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [syncViewportState, project?.id]);
+
+  // Auto-follow playhead during playback & center viewport when user jumps playhead outside view
+  useEffect(() => {
+    const el = scrollAreaRef.current;
+    const prevT = prevTimeRef.current;
+    prevTimeRef.current = currentTimeSec;
+    if (!el || !autoFollow) return;
+
+    const headPx = currentTimeSec * pxPerSec;
+    const viewL = el.scrollLeft;
+    const viewW = Math.max(120, el.clientWidth);
+
+    if (isPlaying) {
+      if (headPx > viewL + viewW * 0.86 || headPx < viewL) {
+        el.scrollLeft = Math.max(0, headPx - viewW * 0.15);
+        syncViewportState();
+      }
+    } else if (Math.abs(currentTimeSec - prevT) > 0.01) {
+      if (headPx < viewL + 20 || headPx > viewL + viewW - 20) {
+        el.scrollLeft = Math.max(0, headPx - viewW * 0.35);
+        syncViewportState();
+      }
+    }
+  }, [currentTimeSec, isPlaying, autoFollow, pxPerSec, syncViewportState]);
+
   if (!project || !timeline || !loc) return null;
 
-  const totalSec = Math.max(12, timeline.totalDurationSec + 4);
-  const timelineWidthPx = Math.max(820, Math.round(totalSec * pxPerSec));
   const anyAnchored = project.score.measures.some(
     (m) => m.syncStartSec !== null && m.syncStartSec !== undefined
   );
+
+  const scrollTimelineByPage = (dir: -1 | 1) => {
+    const el = scrollAreaRef.current;
+    if (!el) return;
+    el.scrollTo({
+      left: Math.max(0, el.scrollLeft + dir * Math.max(200, el.clientWidth * 0.75)),
+      behavior: "smooth",
+    });
+  };
+
+  const centerOnPlayhead = () => {
+    const el = scrollAreaRef.current;
+    if (!el) return;
+    const headPx = currentTimeSec * pxPerSec;
+    el.scrollTo({
+      left: Math.max(0, headPx - el.clientWidth * 0.4),
+      behavior: "smooth",
+    });
+  };
+
+  const fitTimelineToWindow = () => {
+    const el = scrollAreaRef.current;
+    const viewW = Math.max(320, el?.clientWidth ?? 900);
+    const fitted = Math.max(4, Math.min(140, Math.floor(((viewW - 24) / Math.max(4, totalSec)) * 10) / 10));
+    setPxPerSec(fitted);
+    window.requestAnimationFrame(() => {
+      if (scrollAreaRef.current) {
+        scrollAreaRef.current.scrollLeft = 0;
+        syncViewportState();
+      }
+    });
+  };
+
+  // Click / drag anywhere on the Full-Track Overview Bar to instantly jump AND pan viewport there!
+  const startOverviewScrub = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    const bar = overviewBarRef.current;
+    if (!bar) return;
+    const jumpFromClientX = (clientX: number) => {
+      const rect = bar.getBoundingClientRect();
+      const frac = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
+      const targetSec = Math.min(timeline.totalDurationSec, frac * totalSec);
+      seekTo(targetSec);
+      const el = scrollAreaRef.current;
+      if (el) {
+        el.scrollLeft = Math.max(0, frac * timelineWidthPx - el.clientWidth * 0.5);
+        syncViewportState();
+      }
+    };
+    jumpFromClientX(e.clientX);
+    const onMove = (ev: MouseEvent) => jumpFromClientX(ev.clientX);
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  // Grab-pan timeline horizontally via Middle-Mouse, Alt+Left-Drag, or dragging empty lane space
+  const startTimelineGrabPan = (e: React.MouseEvent<HTMLDivElement>) => {
+    const isMiddle = e.button === 1;
+    const isAltLeft = e.button === 0 && e.altKey;
+    const isEmptyBgLeft =
+      e.button === 0 &&
+      ((e.target as HTMLElement).dataset.panBg === "true" || e.target === scrollAreaRef.current);
+    if (!isMiddle && !isAltLeft && !isEmptyBgLeft) return;
+
+    const el = scrollAreaRef.current;
+    if (!el) return;
+    e.preventDefault();
+    setIsGrabbingPan(true);
+    const startX = e.clientX;
+    const startScrollL = el.scrollLeft;
+
+    const onMove = (ev: MouseEvent) => {
+      el.scrollLeft = Math.max(0, startScrollL - (ev.clientX - startX));
+      syncViewportState();
+    };
+    const onUp = () => {
+      setIsGrabbingPan(false);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
 
   const handleUploadAudio = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -273,33 +470,42 @@ export const TimelineDock: React.FC = () => {
     window.addEventListener("mouseup", onUp);
   };
 
-  // Compute nice ruler tick interval
-  const secStep = pxPerSec >= 90 ? 1 : pxPerSec >= 45 ? 2 : 5;
+  // Compute nice ruler tick interval (adapts cleanly from zoomed-out 5-min overview up to 160 px/s)
+  const secStep =
+    pxPerSec >= 90 ? 1 : pxPerSec >= 45 ? 2 : pxPerSec >= 18 ? 5 : pxPerSec >= 9 ? 10 : 30;
   const rulerTicks: number[] = [];
   for (let s = 0; s <= totalSec; s += secStep) rulerTicks.push(s);
 
+  const lensLeftPct = Math.max(0, Math.min(100, (viewportInfo.scrollLeft / Math.max(1, timelineWidthPx)) * 100));
+  const lensWidthPct = Math.max(
+    1.5,
+    Math.min(100 - lensLeftPct, (viewportInfo.clientWidth / Math.max(1, timelineWidthPx)) * 100)
+  );
+  const playheadPct = Math.max(0, Math.min(100, (currentTimeSec / Math.max(0.1, totalSec)) * 100));
+  const scoreEndPct = Math.max(0, Math.min(100, (timeline.scoreEndSec / Math.max(0.1, totalSec)) * 100));
+
   return (
-    <section className="h-[246px] shrink-0 bg-[#12151e] border-t border-[#232938] flex flex-col select-none z-10">
+    <section className="h-[268px] min-w-0 shrink-0 bg-[#12151e] border-t border-[#232938] flex flex-col select-none z-10">
       {/* Transport & Audio Controls Bar */}
-      <div className="h-10 shrink-0 bg-[#161a25] border-b border-[#232938] px-3 flex items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
+      <div className="h-10 shrink-0 bg-[#161a25] border-b border-[#232938] px-3 flex items-center justify-between gap-2.5 overflow-x-auto whitespace-nowrap">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             onClick={() => void togglePlay()}
-            className="w-8 h-7 rounded-md bg-blue-600 hover:bg-blue-500 text-white flex items-center justify-center shadow-sm transition"
+            className="w-8 h-7 shrink-0 rounded-md bg-blue-600 hover:bg-blue-500 text-white flex items-center justify-center shadow-sm transition"
             title="播放 / 暂停 (Space)"
           >
             {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
           </button>
           <button
             onClick={stopPlayback}
-            className="w-7 h-7 rounded-md bg-[#202636] hover:bg-[#2a3247] text-zinc-300 flex items-center justify-center transition"
+            className="w-7 h-7 shrink-0 rounded-md bg-[#202636] hover:bg-[#2a3247] text-zinc-300 flex items-center justify-center transition"
             title="停止并回到开头"
           >
             <Square className="w-3.5 h-3.5" />
           </button>
           <button
             onClick={() => setLoopEnabled(!loopEnabled)}
-            className={`w-7 h-7 rounded-md flex items-center justify-center transition ${
+            className={`w-7 h-7 shrink-0 rounded-md flex items-center justify-center transition ${
               loopEnabled
                 ? "bg-blue-600/25 text-blue-300 border border-blue-500/40"
                 : "bg-[#202636] text-zinc-400 hover:text-zinc-200"
@@ -310,12 +516,12 @@ export const TimelineDock: React.FC = () => {
           </button>
 
           {/* Timecode & Measure Readout */}
-          <div className="ml-1 px-2.5 py-1 rounded bg-[#0d1017] border border-[#232938] font-mono text-xs flex items-center gap-2.5">
+          <div className="ml-1 px-2.5 py-1 rounded bg-[#0d1017] border border-[#232938] font-mono text-xs flex items-center gap-2 whitespace-nowrap shrink-0">
             <span className="text-blue-400 font-semibold">{formatTimecode(currentTimeSec)}</span>
             <span className="text-zinc-600">/</span>
             <span className="text-zinc-400">{formatTimecode(timeline.totalDurationSec)}</span>
             <span className="text-zinc-700">|</span>
-            <span className="text-amber-300 text-[11px]">
+            <span className="text-amber-300 text-[11px] whitespace-nowrap">
               {loc.phase === "count-in"
                 ? `预备拍 ${loc.countInBeatIndex + 1}`
                 : `M${loc.measureIndex + 1} · 拍 ${loc.beatNumberInMeasure}`}
@@ -324,16 +530,16 @@ export const TimelineDock: React.FC = () => {
         </div>
 
         {/* Built-in Score Synth & Metronome quick toggles */}
-        <div className="flex items-center gap-3 text-[11px]">
-          <div className="flex items-center gap-1.5 bg-[#0f131b] px-2 py-1 rounded border border-[#232938]">
+        <div className="flex items-center gap-2.5 text-[11px] shrink-0">
+          <div className="flex items-center gap-1.5 bg-[#0f131b] px-2 py-1 rounded border border-[#232938] shrink-0">
             <button
               onClick={() => updateMixerSettings({ scoreSynthMuted: !project.scoreSynthMuted })}
-              className={`flex items-center gap-1 ${
+              className={`flex items-center gap-1 whitespace-nowrap ${
                 project.scoreSynthMuted ? "text-zinc-500 line-through" : "text-emerald-400"
               }`}
               title="开关曲谱内置合成音预览"
             >
-              <Music2 className="w-3.5 h-3.5" />
+              <Music2 className="w-3.5 h-3.5 shrink-0" />
               <span>曲谱合成音</span>
             </button>
             <input
@@ -347,15 +553,15 @@ export const TimelineDock: React.FC = () => {
             />
           </div>
 
-          <div className="flex items-center gap-1.5 bg-[#0f131b] px-2 py-1 rounded border border-[#232938]">
+          <div className="flex items-center gap-1.5 bg-[#0f131b] px-2 py-1 rounded border border-[#232938] shrink-0">
             <button
               onClick={() => updateMixerSettings({ metronomeEnabled: !project.metronomeEnabled })}
-              className={`flex items-center gap-1 ${
+              className={`flex items-center gap-1 whitespace-nowrap ${
                 project.metronomeEnabled ? "text-amber-400" : "text-zinc-400 hover:text-zinc-200"
               }`}
               title="开关演奏节拍器"
             >
-              <Activity className="w-3.5 h-3.5" />
+              <Activity className="w-3.5 h-3.5 shrink-0" />
               <span>节拍器</span>
             </button>
             <input
@@ -370,18 +576,39 @@ export const TimelineDock: React.FC = () => {
           </div>
         </div>
 
-        {/* Right: Zoom & Add Audio Track */}
-        <div className="flex items-center gap-2.5">
-          <div className="hidden lg:flex items-center gap-1.5 text-[11px] text-zinc-400">
-            <span>缩放</span>
+        {/* Right: Zoom, Auto-Follow & Add Audio Track */}
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 shrink-0">
+            <span className="hidden xl:inline">缩放</span>
             <input
               type="range"
-              min={24}
-              max={140}
+              min={4}
+              max={160}
+              step={1}
               value={pxPerSec}
               onChange={(e) => setPxPerSec(Number(e.target.value))}
               className="w-20 h-1"
+              title={`时间轴横向缩放 (${pxPerSec} px/s · 支持 Ctrl+滚轮缩放)`}
             />
+            <button
+              onClick={fitTimelineToWindow}
+              className="px-1.5 py-0.5 rounded bg-[#202636] hover:bg-[#2b3349] text-zinc-300 text-[10px] flex items-center gap-1 whitespace-nowrap shrink-0 transition"
+              title="一键缩放到一屏显示整首曲目与全部音轨"
+            >
+              <Maximize2 className="w-2.5 h-2.5 shrink-0" />
+              全曲
+            </button>
+            <button
+              onClick={() => setAutoFollow((v) => !v)}
+              className={`px-1.5 py-0.5 rounded text-[10px] border whitespace-nowrap shrink-0 transition ${
+                autoFollow
+                  ? "bg-blue-600/20 border-blue-500/40 text-blue-300"
+                  : "bg-[#202636] border-transparent text-zinc-400 hover:text-zinc-200"
+              }`}
+              title="播放或跳转小节时时间线自动跟随播放头"
+            >
+              跟随
+            </button>
           </div>
 
           <input
@@ -394,21 +621,123 @@ export const TimelineDock: React.FC = () => {
           <button
             onClick={() => fileInputRef.current?.click()}
             disabled={uploadingAudio}
-            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-600/90 hover:bg-emerald-500 text-white text-xs font-medium transition disabled:opacity-50"
+            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-emerald-600/90 hover:bg-emerald-500 text-white text-xs font-medium whitespace-nowrap shrink-0 transition disabled:opacity-50"
           >
-            <Plus className="w-3.5 h-3.5" />
+            <Plus className="w-3.5 h-3.5 shrink-0" />
             {uploadingAudio ? "分析音频中..." : "添加音频轨道"}
           </button>
         </div>
       </div>
 
+      {/* Full-Song Mini-Map & Fast-Jump Navigation Bar (Solves jumping directly to any part of long tracks!) */}
+      <div className="h-6 shrink-0 bg-[#10141e] border-b border-[#232938] flex items-stretch min-w-0">
+        <div className="w-[228px] shrink-0 border-r border-[#232938] px-2 flex items-center justify-between text-[10px] text-zinc-400 bg-[#131723]">
+          <span className="font-medium text-zinc-300">全局进度快跳</span>
+          <div className="flex items-center gap-0.5">
+            <button
+              onClick={() => scrollTimelineByPage(-1)}
+              className="p-0.5 rounded hover:bg-[#232b3f] text-zinc-300"
+              title="向左翻一屏时间线"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={centerOnPlayhead}
+              className="px-1 py-0.5 rounded hover:bg-[#232b3f] text-zinc-300 flex items-center gap-0.5"
+              title="将视野定位至当前播放头"
+            >
+              <Crosshair className="w-3 h-3 text-rose-400" />
+              <span>定位</span>
+            </button>
+            <button
+              onClick={() => scrollTimelineByPage(1)}
+              className="p-0.5 rounded hover:bg-[#232b3f] text-zinc-300"
+              title="向右翻一屏时间线"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <div
+          ref={overviewBarRef}
+          onMouseDown={startOverviewScrub}
+          title="点击或拖动任意位置，直接快速跳转到长曲目/长音轨的对应时间段并同步移动视野"
+          className="flex-1 min-w-0 relative bg-[#0a0d14] cursor-pointer overflow-hidden group"
+        >
+          {/* Miniature score duration band */}
+          <div
+            style={{
+              left: `${(timeline.countInSec / Math.max(0.1, totalSec)) * 100}%`,
+              width: `${Math.max(0.5, scoreEndPct - (timeline.countInSec / Math.max(0.1, totalSec)) * 100)}%`,
+            }}
+            className="absolute top-1 h-1.5 rounded-sm bg-blue-500/30 pointer-events-none"
+          />
+
+          {/* Miniature audio track spans */}
+          {project.audioTracks.map((tr, idx) => {
+            const totalDur = Math.max(0.1, tr.duration || tr.analysis?.duration || 1);
+            const trimStart = Math.max(0, tr.trimStartSec);
+            const trimEnd = tr.trimEndSec > trimStart ? Math.min(totalDur, tr.trimEndSec) : totalDur;
+            const clipDur = Math.max(0.1, trimEnd - trimStart);
+            const startS = Math.max(0, timeline.countInSec + tr.offsetSec);
+            const lPct = Math.min(100, (startS / Math.max(0.1, totalSec)) * 100);
+            const wPct = Math.min(100 - lPct, (clipDur / Math.max(0.1, totalSec)) * 100);
+            return (
+              <div
+                key={tr.id}
+                style={{
+                  left: `${lPct}%`,
+                  width: `${Math.max(0.5, wPct)}%`,
+                  top: `${11 + (idx % 2) * 5}px`,
+                  backgroundColor: tr.muted ? "rgba(148,163,184,0.28)" : `${tr.color}88`,
+                }}
+                className="absolute h-1 rounded-sm pointer-events-none"
+              />
+            );
+          })}
+
+          {/* Elapsed time subtle tint */}
+          <div
+            style={{ width: `${playheadPct}%` }}
+            className="absolute inset-y-0 left-0 bg-rose-500/10 pointer-events-none"
+          />
+
+          {/* Quarter-point timestamp hints */}
+          {[0.25, 0.5, 0.75].map((q) => (
+            <div
+              key={q}
+              style={{ left: `${q * 100}%` }}
+              className="absolute inset-y-0 border-l border-white/5 pl-1 flex items-center text-[9px] font-mono text-zinc-600 pointer-events-none"
+            >
+              {formatTimecode(totalSec * q)}
+            </div>
+          ))}
+
+          {/* Current Visible Viewport Window Lens */}
+          <div
+            style={{ left: `${lensLeftPct}%`, width: `${lensWidthPct}%` }}
+            className="absolute inset-y-0.5 rounded-[3px] border border-sky-400/75 bg-sky-400/12 group-hover:border-sky-300 pointer-events-none transition-colors"
+          />
+
+          {/* Global Playhead Indicator on Overview */}
+          <div
+            style={{ left: `${playheadPct}%` }}
+            className="absolute inset-y-0 w-0.5 bg-rose-500 shadow-[0_0_6px_rgba(244,63,94,0.9)] pointer-events-none"
+          />
+        </div>
+      </div>
+
       {/* Multi-Track Timeline Body */}
-      <div className="flex-1 min-h-0 flex overflow-hidden">
+      <div className="flex-1 min-h-0 min-w-0 flex overflow-hidden">
         {/* Left Fixed Track Headers */}
-        <div className="w-[228px] shrink-0 bg-[#141823] border-r border-[#232938] flex flex-col overflow-y-auto">
+        <div
+          ref={leftHeadersRef}
+          className="w-[228px] shrink-0 bg-[#141823] border-r border-[#232938] flex flex-col overflow-y-auto"
+        >
           {/* Ruler Spacer */}
-          <div className="h-6 shrink-0 border-b border-[#232938] px-2.5 flex items-center justify-between text-[10px] text-zinc-500">
-            <span>多轨时间轴</span>
+          <div className="h-6 shrink-0 sticky top-0 z-20 bg-[#141823] border-b border-[#232938] px-2.5 flex items-center justify-between text-[10px] text-zinc-500">
+            <span>多轨时间轴（滚轮横向移动）</span>
             <span>♩= {Math.round(project.score.defaultTempo)}</span>
           </div>
 
@@ -567,8 +896,19 @@ export const TimelineDock: React.FC = () => {
         </div>
 
         {/* Right Scrollable Timeline Lanes */}
-        <div ref={scrollAreaRef} className="flex-1 overflow-auto bg-[#0d1017] relative">
-          <div style={{ width: `${timelineWidthPx}px` }} className="relative min-h-full">
+        <div
+          ref={scrollAreaRef}
+          onScroll={syncViewportState}
+          onMouseDown={startTimelineGrabPan}
+          className={`timeline-scroll flex-1 min-w-0 overflow-x-auto overflow-y-auto bg-[#0d1017] relative ${
+            isGrabbingPan ? "cursor-grabbing" : ""
+          }`}
+        >
+          <div
+            data-pan-bg="true"
+            style={{ width: `${timelineWidthPx}px` }}
+            className="relative min-h-full"
+          >
             {/* Time Ruler */}
             <div
               onMouseDown={startRulerScrub}
@@ -580,13 +920,13 @@ export const TimelineDock: React.FC = () => {
                   style={{ left: `${s * pxPerSec}px` }}
                   className="absolute top-0 bottom-0 border-l border-[#2a3145] pl-1 flex items-center text-[10px] font-mono text-zinc-500 pointer-events-none"
                 >
-                  {s}s
+                  {s >= 60 ? formatTimecode(s).replace(/\.0$/, "") : `${s}s`}
                 </div>
               ))}
             </div>
 
             {/* Lane 1: Score Measures & Draggable Sync Anchors */}
-            <div className="h-12 border-b border-[#232938] relative bg-[#10141f]">
+            <div data-pan-bg="true" className="h-12 border-b border-[#232938] relative bg-[#10141f]">
               {/* Count-in block */}
               {timeline.countInSec > 0.01 && (
                 <div
@@ -679,6 +1019,7 @@ export const TimelineDock: React.FC = () => {
               return (
                 <div
                   key={tr.id}
+                  data-pan-bg="true"
                   className="h-[68px] border-b border-[#232938] relative bg-[#0c0f16]"
                 >
                   <div

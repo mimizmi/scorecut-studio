@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   FileMusic,
   LayoutGrid,
@@ -76,9 +76,15 @@ export const InspectorPanel: React.FC = () => {
   const [tab, setTab] = useState<TabId>("note");
   const [transposeTarget, setTransposeTarget] = useState<"event" | "measure" | "score">("score");
   const [newPartClef, setNewPartClef] = useState<ClefType>("treble");
+  const [voltaNum, setVoltaNum] = useState<string>("1");
+  const [voltaStart, setVoltaStart] = useState<number>(1);
+  const [voltaEnd, setVoltaEnd] = useState<number>(1);
+  const [voltaOpenRight, setVoltaOpenRight] = useState<boolean>(false);
+  const [voltaAutoRepeat, setVoltaAutoRepeat] = useState<boolean>(true);
 
   const project = useStudioStore((s) => s.project);
   const selection = useStudioStore((s) => s.selection);
+  const pendingVolta = useStudioStore((s) => s.pendingVolta);
   const updateScoreMeta = useStudioStore((s) => s.updateScoreMeta);
   const updateVideoConfig = useStudioStore((s) => s.updateVideoConfig);
   const updateSelectedEvent = useStudioStore((s) => s.updateSelectedEvent);
@@ -87,7 +93,9 @@ export const InspectorPanel: React.FC = () => {
   const updateMeasure = useStudioStore((s) => s.updateMeasure);
   const toggleMeasureRepeatStart = useStudioStore((s) => s.toggleMeasureRepeatStart);
   const toggleMeasureRepeatEnd = useStudioStore((s) => s.toggleMeasureRepeatEnd);
-  const applyVoltaEnding = useStudioStore((s) => s.applyVoltaEnding);
+  const startPendingVolta = useStudioStore((s) => s.startPendingVolta);
+  const cancelPendingVolta = useStudioStore((s) => s.cancelPendingVolta);
+  const applyVoltaRange = useStudioStore((s) => s.applyVoltaRange);
   const extendVoltaEnding = useStudioStore((s) => s.extendVoltaEnding);
   const clearVoltaEnding = useStudioStore((s) => s.clearVoltaEnding);
   const toggleMeasureSegno = useStudioStore((s) => s.toggleMeasureSegno);
@@ -106,6 +114,42 @@ export const InspectorPanel: React.FC = () => {
     () => (project ? resolveVoltaSpans(project.score.measures) : []),
     [project]
   );
+
+  const curSpanForSync = useMemo(
+    () =>
+      voltaSpans.find(
+        (sp) => selection.measureIndex >= sp.startIdx && selection.measureIndex <= sp.endIdx
+      ) ?? null,
+    [voltaSpans, selection.measureIndex]
+  );
+
+  useEffect(() => {
+    const selA = selection.measureIndex;
+    const selB = selection.endMeasureIndex ?? selA;
+    const rMin = Math.min(selA, selB) + 1;
+    const rMax = Math.max(selA, selB) + 1;
+    if (selB !== selA) {
+      setVoltaStart(rMin);
+      setVoltaEnd(rMax);
+    } else if (curSpanForSync) {
+      setVoltaNum(curSpanForSync.numbers);
+      setVoltaStart(curSpanForSync.startIdx + 1);
+      setVoltaEnd(curSpanForSync.endIdx + 1);
+      setVoltaOpenRight(curSpanForSync.openRight);
+      const isSecond = curSpanForSync.numbers === "2" || curSpanForSync.numbers === "3";
+      setVoltaAutoRepeat(!isSecond);
+    } else {
+      setVoltaStart(selA + 1);
+      setVoltaEnd(selA + 1);
+    }
+  }, [
+    selection.measureIndex,
+    selection.endMeasureIndex,
+    curSpanForSync?.startIdx,
+    curSpanForSync?.endIdx,
+    curSpanForSync?.numbers,
+    curSpanForSync?.openRight,
+  ]);
 
   if (!project || !timeline) return null;
 
@@ -689,53 +733,171 @@ export const InspectorPanel: React.FC = () => {
               </div>
             </section>
 
-            {/* Volta Ending Bracket Builder */}
+            {/* Volta Ending Bracket Builder (Start-to-End Multi-Measure Framing) */}
             <section className="space-y-2.5 bg-[#181c28] rounded-lg p-3 border border-[#252c3f]">
               <div className="flex items-center justify-between">
                 <h4 className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                  一房子 / 二房子括号（支持跨行跨页）
+                  一房子 / 二房子起止框选（支持跨行跨页）
                 </h4>
                 {activeVoltaSpan && (
                   <span className="text-[10px] font-mono text-amber-300">
-                    {activeVoltaSpan.numbers}. (M{activeVoltaSpan.startIdx + 1}–M
+                    当前 {activeVoltaSpan.numbers}. (M{activeVoltaSpan.startIdx + 1}–M
                     {activeVoltaSpan.endIdx + 1})
                   </span>
                 )}
               </div>
-              <div className="grid grid-cols-3 gap-1.5">
-                <button
-                  onClick={() => applyVoltaEnding(mIdx, "1", 1, false)}
-                  className={`py-1.5 rounded border text-[11px] font-medium ${
-                    activeVoltaSpan?.numbers === "1"
-                      ? "bg-amber-500/25 border-amber-400 text-amber-200"
-                      : "bg-[#0f121a] border-[#283044] text-zinc-300 hover:bg-[#20273a]"
-                  }`}
-                >
-                  设 1房子
-                </button>
-                <button
-                  onClick={() => applyVoltaEnding(mIdx, "2", 1, true)}
-                  className={`py-1.5 rounded border text-[11px] font-medium ${
-                    activeVoltaSpan?.numbers === "2"
-                      ? "bg-amber-500/25 border-amber-400 text-amber-200"
-                      : "bg-[#0f121a] border-[#283044] text-zinc-300 hover:bg-[#20273a]"
-                  }`}
-                >
-                  设 2房子
-                </button>
-                <button
-                  onClick={() => applyVoltaEnding(mIdx, "1,2", 1, false)}
-                  className={`py-1.5 rounded border text-[11px] font-medium ${
-                    activeVoltaSpan?.numbers === "1,2"
-                      ? "bg-amber-500/25 border-amber-400 text-amber-200"
-                      : "bg-[#0f121a] border-[#283044] text-zinc-300 hover:bg-[#20273a]"
-                  }`}
-                >
-                  1,2房子
-                </button>
+
+              {/* 1. House Type Selector */}
+              <div className="grid grid-cols-4 gap-1">
+                {(
+                  [
+                    { id: "1", label: "1房子", open: false, rep: true },
+                    { id: "2", label: "2房子", open: true, rep: false },
+                    { id: "1,2", label: "1,2房", open: false, rep: true },
+                    { id: "3", label: "3房子", open: true, rep: false },
+                  ] as const
+                ).map((vh) => (
+                  <button
+                    key={vh.id}
+                    onClick={() => {
+                      setVoltaNum(vh.id);
+                      setVoltaOpenRight(vh.open);
+                      setVoltaAutoRepeat(vh.rep);
+                    }}
+                    className={`py-1.5 rounded border text-[11px] font-medium transition ${
+                      voltaNum === vh.id
+                        ? "bg-amber-500/25 border-amber-400 text-amber-200"
+                        : "bg-[#0f121a] border-[#283044] text-zinc-300 hover:bg-[#20273a]"
+                    }`}
+                  >
+                    {vh.label}
+                  </button>
+                ))}
               </div>
+
+              {/* 2. Explicit Start ~ End Measure Range Selectors */}
+              <div className="grid grid-cols-2 gap-2 pt-0.5">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-zinc-400">开头小节 [</span>
+                    <button
+                      onClick={() => setVoltaStart(mIdx + 1)}
+                      className="text-amber-400 hover:text-amber-300"
+                      title="将当前选中的小节设为房子开头"
+                    >
+                      取当前 M{mIdx + 1}
+                    </button>
+                  </div>
+                  <select
+                    value={Math.min(score.measures.length, Math.max(1, voltaStart))}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setVoltaStart(v);
+                      if (voltaEnd < v) setVoltaEnd(v);
+                    }}
+                    className="w-full px-2 py-1.5 rounded bg-[#0f121a] border border-[#283044] text-[11px] text-zinc-100 focus:outline-none focus:border-amber-500"
+                  >
+                    {score.measures.map((mItem, idx) => (
+                      <option key={mItem.id} value={idx + 1}>
+                        第 {idx + 1} 小节
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[10px]">
+                    <span className="text-zinc-400">结尾小节 ]</span>
+                    <button
+                      onClick={() => setVoltaEnd(mIdx + 1)}
+                      className="text-amber-400 hover:text-amber-300"
+                      title="将当前选中的小节设为房子结尾"
+                    >
+                      取当前 M{mIdx + 1}
+                    </button>
+                  </div>
+                  <select
+                    value={Math.min(score.measures.length, Math.max(1, voltaEnd))}
+                    onChange={(e) => {
+                      const v = Number(e.target.value);
+                      setVoltaEnd(v);
+                      if (voltaStart > v) setVoltaStart(v);
+                    }}
+                    className="w-full px-2 py-1.5 rounded bg-[#0f121a] border border-[#283044] text-[11px] text-zinc-100 focus:outline-none focus:border-amber-500"
+                  >
+                    {score.measures.map((mItem, idx) => (
+                      <option key={mItem.id} value={idx + 1}>
+                        第 {idx + 1} 小节
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* 3. Framing Options */}
+              <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-300 pt-0.5">
+                <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={voltaAutoRepeat}
+                    onChange={(e) => setVoltaAutoRepeat(e.target.checked)}
+                    className="rounded accent-amber-500"
+                  />
+                  <span>结尾自动加 :||</span>
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={voltaOpenRight}
+                    onChange={(e) => setVoltaOpenRight(e.target.checked)}
+                    className="rounded accent-amber-500"
+                  />
+                  <span>右端开口</span>
+                </label>
+              </div>
+
+              {/* 4. Primary Apply Range & Interactive Canvas Pick Buttons */}
+              <div className="space-y-1.5 pt-0.5">
+                <button
+                  onClick={() =>
+                    applyVoltaRange(
+                      voltaStart - 1,
+                      voltaEnd - 1,
+                      voltaNum,
+                      voltaOpenRight,
+                      voltaAutoRepeat
+                    )
+                  }
+                  className="w-full py-1.5 px-2.5 rounded-md bg-amber-500 hover:bg-amber-400 text-black font-semibold text-[11px] transition shadow-sm"
+                >
+                  {voltaStart === voltaEnd
+                    ? `应用 ${voltaNum}房子（第 ${voltaStart} 小节）`
+                    : `一键框住 M${Math.min(voltaStart, voltaEnd)}–M${Math.max(voltaStart, voltaEnd)} 设为 ${voltaNum}房子`}
+                </button>
+
+                {pendingVolta ? (
+                  <button
+                    onClick={cancelPendingVolta}
+                    className="w-full py-1.5 px-2 rounded-md bg-amber-950/70 hover:bg-amber-900/70 border border-amber-400/60 text-amber-200 text-[10px] font-medium transition"
+                  >
+                    正在谱面点选 {pendingVolta.numbers}房子结尾（开头 M
+                    {pendingVolta.startIdx + 1}）· 点击取消
+                  </button>
+                ) : (
+                  <button
+                    onClick={() =>
+                      startPendingVolta(mIdx, voltaNum, voltaOpenRight, voltaAutoRepeat)
+                    }
+                    className="w-full py-1.5 px-2 rounded-md bg-[#0f121a] hover:bg-[#1f2638] border border-amber-500/35 text-amber-300 text-[10px] font-medium transition"
+                    title="以当前小节为开头，随后直接在曲谱画布上点击结尾小节即可整段框住"
+                  >
+                    以当前 M{mIdx + 1} 为开头，在谱面点选结尾 [ → ]
+                  </button>
+                )}
+              </div>
+
               {activeVoltaSpan && (
-                <div className="grid grid-cols-4 gap-1">
+                <div className="grid grid-cols-4 gap-1 pt-1 border-t border-[#232a3c]">
                   <button
                     onClick={() => extendVoltaEnding(mIdx, -1)}
                     disabled={activeVoltaSpan.startIdx === activeVoltaSpan.endIdx}
@@ -774,7 +936,7 @@ export const InspectorPanel: React.FC = () => {
                     onClick={() => clearVoltaEnding(mIdx)}
                     className="py-1 rounded bg-[#0f121a] border border-rose-500/40 text-[10px] text-rose-300 hover:bg-rose-500/15"
                   >
-                    清除
+                    清除整段
                   </button>
                 </div>
               )}

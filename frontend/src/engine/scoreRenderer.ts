@@ -1327,6 +1327,11 @@ export interface RenderOptions {
   scrollYOverride?: number | null;
   editorSelection?: SelectionState | null;
   showEditorChrome?: boolean;
+  pendingVoltaPreview?: {
+    numbers: string;
+    startIdx: number;
+    hoverEndIdx: number | null;
+  } | null;
   hoverGhost?: {
     measureIndex: number;
     staffKey: string;
@@ -1578,18 +1583,75 @@ export function renderScoreFrame(
         ctx.restore();
       }
 
-      // Active / Selected Measure Background Tint
+      // Active / Selected / Pending-Volta Range Measure Background Tint
+      const selA = opts.editorSelection?.measureIndex ?? -1;
+      const selB =
+        opts.editorSelection?.endMeasureIndex !== null &&
+        opts.editorSelection?.endMeasureIndex !== undefined
+          ? opts.editorSelection.endMeasureIndex
+          : selA;
+      const selMin = Math.min(selA, selB);
+      const selMax = Math.max(selA, selB);
+
+      const pv = opts.showEditorChrome ? opts.pendingVoltaPreview : null;
+      const pvEnd = pv ? (pv.hoverEndIdx ?? pv.startIdx) : -1;
+      const pvMin = pv ? Math.min(pv.startIdx, pvEnd) : -1;
+      const pvMax = pv ? Math.max(pv.startIdx, pvEnd) : -1;
+
       for (const ml of sys.measures) {
         const isCurrentMeasure = loc.phase === "playing" && ml.measureIndex === loc.measureIndex;
+        const isInPendingVolta = Boolean(pv && ml.measureIndex >= pvMin && ml.measureIndex <= pvMax);
         const isSelectedMeasure =
-          Boolean(opts.showEditorChrome) && opts.editorSelection?.measureIndex === ml.measureIndex;
+          Boolean(opts.showEditorChrome) &&
+          selA >= 0 &&
+          ml.measureIndex >= selMin &&
+          ml.measureIndex <= selMax;
 
         const padTop = isPureJianpu ? js * 0.55 : ls * 0.6;
         const padBot = isPureJianpu ? js * 0.4 : ls * (config.showLyrics ? 2.4 : 1.2);
         const boxTop = sys.topY - padTop + (isPureJianpu && sys.hasVoltaRow ? js * 0.45 : 0);
         const boxH = sys.bottomY - sys.topY + padTop + padBot - (isPureJianpu && sys.hasVoltaRow ? js * 0.45 : 0);
 
-        if (isCurrentMeasure && config.highlightStyle !== "cursor-bar") {
+        if (isInPendingVolta && pv) {
+          ctx.save();
+          ctx.fillStyle = "rgba(245, 158, 11, 0.14)";
+          ctx.strokeStyle = "rgba(245, 158, 11, 0.88)";
+          ctx.lineWidth = Math.max(2, scale * 1.8);
+          ctx.setLineDash([7 * scale, 4 * scale]);
+          drawRoundedRect(ctx, ml.x + 2, boxTop, ml.width - 4, boxH, Math.round(8 * scale));
+          ctx.fill();
+          ctx.stroke();
+
+          // Draw live preview volta top bracket hook so user sees the exact framed span!
+          const bracketY = boxTop - Math.max(4, scale * 5);
+          const hookH = Math.max(8, scale * 11);
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          if (ml.measureIndex === pvMin) {
+            ctx.moveTo(ml.x + 3, bracketY + hookH);
+            ctx.lineTo(ml.x + 3, bracketY);
+          } else {
+            ctx.moveTo(ml.x + 1, bracketY);
+          }
+          ctx.lineTo(ml.x + ml.width - 3, bracketY);
+          if (ml.measureIndex === pvMax) {
+            ctx.lineTo(ml.x + ml.width - 3, bracketY + hookH);
+          }
+          ctx.stroke();
+
+          if (ml.measureIndex === pvMin) {
+            ctx.fillStyle = "#d97706";
+            ctx.font = `700 ${Math.round(Math.max(11, scale * 13))}px "Inter", "PingFang SC", sans-serif`;
+            ctx.textAlign = "left";
+            ctx.textBaseline = "bottom";
+            ctx.fillText(
+              `${pv.numbers}. 框选 M${pvMin + 1}–M${pvMax + 1}`,
+              ml.x + 8,
+              bracketY - 2
+            );
+          }
+          ctx.restore();
+        } else if (isCurrentMeasure && config.highlightStyle !== "cursor-bar") {
           ctx.save();
           ctx.fillStyle = hexToRgba(config.highlightColor, palette.isDark ? 0.13 : 0.065);
           drawRoundedRect(ctx, ml.x + 3, boxTop, ml.width - 6, boxH, Math.round(10 * scale));
@@ -1597,10 +1659,14 @@ export function renderScoreFrame(
           ctx.restore();
         } else if (isSelectedMeasure) {
           ctx.save();
-          ctx.strokeStyle = "rgba(59, 130, 246, 0.48)";
-          ctx.lineWidth = Math.max(1.5, scale * 1.25);
+          if (selMax > selMin) {
+            ctx.fillStyle = "rgba(59, 130, 246, 0.08)";
+          }
+          ctx.strokeStyle = selMax > selMin ? "rgba(59, 130, 246, 0.78)" : "rgba(59, 130, 246, 0.48)";
+          ctx.lineWidth = Math.max(1.5, scale * (selMax > selMin ? 1.6 : 1.25));
           ctx.setLineDash([6 * scale, 4 * scale]);
           drawRoundedRect(ctx, ml.x + 2, boxTop, ml.width - 4, boxH, Math.round(8 * scale));
+          if (selMax > selMin) ctx.fill();
           ctx.stroke();
           ctx.restore();
         }

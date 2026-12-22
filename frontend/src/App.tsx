@@ -48,6 +48,19 @@ export const App: React.FC = () => {
         return;
       }
 
+      if (e.key === "Escape") {
+        if (state.pendingVolta) {
+          e.preventDefault();
+          state.cancelPendingVolta();
+          return;
+        }
+        if (state.selection.endMeasureIndex !== null && state.selection.endMeasureIndex !== undefined) {
+          e.preventDefault();
+          state.setSelection({ endMeasureIndex: null });
+          return;
+        }
+      }
+
       if (inInput || projectsOpen || importOpen || exportOpen) return;
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
@@ -199,7 +212,7 @@ export const App: React.FC = () => {
       {toast && (
         <div
           onClick={clearToast}
-          className={`fixed bottom-[260px] left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg text-xs font-medium shadow-xl border cursor-pointer transition ${
+          className={`fixed bottom-[282px] left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg text-xs font-medium shadow-xl border cursor-pointer transition ${
             toast.type === "error"
               ? "bg-rose-950/95 border-rose-500/50 text-rose-100"
               : toast.type === "success"
