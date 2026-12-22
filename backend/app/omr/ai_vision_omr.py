@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -25,7 +26,9 @@ from .local_omr import rasterize_input_to_images
 OMR_SYSTEM_PROMPT = """You are a world-class Optical Music Recognition (OMR) system specializing in BOTH Western five-line staff notation (including piano grand staff) AND Chinese numbered Jianpu notation (简谱 1 2 3 4 5 6 7, including flute/erhu/vocal/folk scores).
 
 Analyze the sheet music image carefully, row by row, measure by measure, from the VERY FIRST measure (including intro / rest bars / pickup measures — NEVER skip intro notes or rest bars!).
-Output ONLY valid raw JSON matching this exact schema:
+Output ONLY valid strict ASCII JSON (no markdown fences, no prose, no smart/curly quotes like “” or ‘’, always use straight ASCII double quotes " and curly braces {}).
+
+Schema:
 {
   "title": "string",
   "subtitle": "string",
@@ -36,73 +39,192 @@ Output ONLY valid raw JSON matching this exact schema:
   "clef": "treble" | "grand" | "bass",
   "measures": [
     {
-      "rehearsalMark": null,
-      "timeSignature": null,
-      "keySignature": null,
-      "tempo": null,
-      "repeatStart": false,
-      "repeatEnd": false,
-      "repeatTimes": 2,
-      "introParenStart": false,
-      "introParenEnd": false,
-      "segno": false,
-      "coda": false,
-      "navJump": null,
-      "ending": null,
       "treble": [
         {
-          "type": "note" | "rest",
-          "pitches": [{"step": "C"|"D"|"E"|"F"|"G"|"A"|"B", "octave": 4, "alter": 0, "tiedToNext": false}],
-          "duration": "whole"|"half"|"quarter"|"eighth"|"16th"|"32nd",
-          "dots": 0,
-          "graceNotes": [],
-          "chordSymbol": null,
-          "lyric": null,
-          "dynamic": null,
-          "articulation": null,
-          "slur": null
+          "type": "note",
+          "pitches": [{"step": "C", "octave": 4, "alter": 0}],
+          "duration": "quarter"
         }
-      ],
-      "bass": []
+      ]
     }
   ]
 }
 
-CRITICAL TRANSCRIPTION RULES (read every symbol with extreme care):
+Optional measure keys (include ONLY when non-default!):
+- "rehearsalMark": "A"
+- "timeSignature": {"beats": 3, "beatType": 4}
+- "keySignature": -1
+- "tempo": 72
+- "repeatStart": true
+- "repeatEnd": true
+- "repeatTimes": 3 (only if > 2)
+- "introParenStart": true / "introParenEnd": true
+- "segno": true / "coda": true
+- "navJump": "D.C."|"D.C. al Fine"|"D.C. al Coda"|"D.S."|"D.S. al Fine"|"D.S. al Coda"|"To Coda"|"Fine"
+- "ending": {"numbers": "1", "position": "single"|"start"|"middle"|"end", "openRight": false}
+- "bass": [...] (ONLY if clef is "grand")
+
+Optional event keys (include ONLY when non-default!):
+- "dots": 1 or 2
+- "graceNotes": [{"step": "D", "octave": 4, "alter": 0}]
+- "chordSymbol": "Am"
+- "lyric": "字"
+- "dynamic": "mf"
+- "articulation": "staccato"|"accent"|"tenuto"|"fermata"|"trill"|"mordent"|"breath"
+- "slur": "start"|"end"
+- Inside pitch: "tiedToNext": true (ONLY if tied!)
+
+CRITICAL TRANSCRIPTION RULES:
 1. NEVER skip intro measures, pickup measures (弱起), full-measure rests (0 0 0 0), or short cue bars! Count EVERY barline from top-left to bottom-right.
 2. defaultKeySignature is circle-of-fifths integer (-7..7): C=0, G=1, D=2, A=3, E=4, B=5, F#=6, F=-1, Bb=-2, Eb=-3, Ab=-4, Db=-5.
 3. For Jianpu (1 2 3 4 5 6 7) with e.g. 1=F:
    - Middle octave: 1=F4, 2=G4, 3=A4, 4=Bb4, #4=B4, 5=C5, 6=D5, 7=E5.
    - Dots BELOW digit shift down 1 octave per dot (e.g. 5. = C4, 6. = D4, 7. = E4).
    - Dots ABOVE digit shift up 1 octave per dot.
-   - Dashes "-" prolong by 1 beat each (e.g. "6 - - -" = whole note, "3 - 7 -" = two half notes, "2 - - 2_3" = dotted-half + two eighths).
+   - Dashes "-" prolong by 1 beat each ("6 - - -" = whole note, "3 - 7 -" = two half notes, "2 - - 2_3" = dotted-half + two eighths).
    - Underlines halve duration (1 underline = eighth, 2 underlines = 16th).
-   - "0 0 0 0" = whole rest.
-4. REPEAT BARLINES & NAVIGATION (CRITICAL!):
-   - If a measure starts with "||:" (forward repeat dots on left), set "repeatStart": true.
-   - If a measure ends with ":||" (backward repeat dots on right), set "repeatEnd": true. A single measure CAN have BOTH repeatStart and repeatEnd!
-   - If parentheses enclose an intro section "( ... )", set "introParenStart": true on the opening bar and "introParenEnd": true on the closing bar.
-   - VOLTA ENDINGS (一房子 / 二房子 / 1. / 2. brackets): Look ABOVE the staff/digits for horizontal bracket lines labeled "1." / "2." / "1,2." / "3.". EVEN IF A BRACKET SPANS 4 TO 12 MEASURES OR CROSSES A LINE BREAK, mark EVERY measure under that bracket:
-     - Single measure bracket: {"numbers": "1", "position": "single", "openRight": false}
-     - Multi-measure bracket: first measure "start", EVERY intermediate measure "middle", final measure "end" (set "openRight": true for open-ended 2nd endings).
-   - Mark "segno": true for 𝄋, "coda": true for 𝄌, and "navJump" as one of: "D.C.", "D.C. al Fine", "D.C. al Coda", "D.S.", "D.S. al Fine", "D.S. al Coda", "To Coda", "Fine".
-5. GRACE NOTES (前倚音, tiny digits/notes before main note): put them in "graceNotes": [{"step": "...", "octave": 4, "alter": 0}].
-6. ARTICULATIONS / ORNAMENTS: "mordent" (~), "trill" (tr / ~~~), "breath" (v / '), "fermata", "staccato", "accent", "tenuto".
-7. SLURS & TIES: Use "slur": "start" / "end" for curved phrase arcs; use "tiedToNext": true on the pitch when the arc connects two IDENTICAL pitches (especially across barlines!).
-8. If single staff/melody, leave "bass": [] and set "clef": "treble". If piano grand staff, populate both "treble" and "bass" and set "clef": "grand".
-9. Output ONLY raw JSON without markdown fences or prose."""
+   - "0 0 0 0" = whole rest: {"type":"rest","duration":"whole"}.
+4. REPEAT BARLINES & NAVIGATION:
+   - "||:" on left -> "repeatStart": true.
+   - ":||" on right -> "repeatEnd": true. A single measure CAN have both!
+   - Intro parentheses "( ... )" -> "introParenStart": true / "introParenEnd": true.
+   - VOLTA ENDINGS (1. / 2. / 1,2. / 3. brackets): Even if a bracket spans 4-12 measures or crosses a line break, mark EVERY measure under it: single="single", multi="start", "middle"..., "end" (openRight=true for open-ended 2nd endings).
+5. GRACE NOTES (前倚音): tiny digits/notes before main note go in "graceNotes".
+6. SLURS & TIES: "slur":"start"/"end" for phrase arcs; "tiedToNext":true when connecting identical pitches (including across barlines).
+7. Always use valid JSON with straight ASCII double quotes " and curly braces {}. Never output markdown fences or commentary."""
 
 VALID_STEPS = {"C", "D", "E", "F", "G", "A", "B"}
 VALID_DURS = {"whole", "half", "quarter", "eighth", "16th", "32nd"}
 VALID_ARTS = {"staccato", "accent", "tenuto", "fermata", "trill", "mordent", "breath"}
 VALID_NAVS = {"D.C.", "D.C. al Fine", "D.C. al Coda", "D.S.", "D.S. al Fine", "D.S. al Coda", "To Coda", "Fine"}
 
+DEFAULT_OPTIONS = {
+    "thinkingMode": "disabled",  # disabled | auto | enabled
+    "jsonMode": True,
+    "maxTokens": 16384,
+    "temperature": 0.0,
+    "imageMaxWidth": 2200,
+    "imageQuality": 92,
+    "imageDetail": "high",  # high | auto | low
+    "maxPages": 6,
+    "timeoutSec": 180,
+    "maxRetries": 2,
+    "compactOutput": True,
+    "autoRepairJson": True,
+    "customHint": "",
+}
+
 
 def _uid(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:8]}"
 
 
-def _extract_json(text: str, finish_reason: str = "", model: str = "") -> dict:
+def _merge_options(raw_opts: dict | None, provider: str, model: str) -> dict:
+    opts = dict(DEFAULT_OPTIONS)
+    if isinstance(raw_opts, dict):
+        for k in DEFAULT_OPTIONS:
+            if k in raw_opts and raw_opts[k] is not None:
+                opts[k] = raw_opts[k]
+    opts["thinkingMode"] = str(opts["thinkingMode"]) if opts["thinkingMode"] in ("disabled", "auto", "enabled") else "disabled"
+    opts["jsonMode"] = bool(opts["jsonMode"])
+    opts["maxTokens"] = max(2048, min(65536, int(opts["maxTokens"] or 16384)))
+    opts["temperature"] = max(0.0, min(1.0, float(opts["temperature"] if opts["temperature"] is not None else 0.0)))
+    opts["imageMaxWidth"] = max(800, min(3200, int(opts["imageMaxWidth"] or 2200)))
+    opts["imageQuality"] = max(60, min(98, int(opts["imageQuality"] or 92)))
+    opts["imageDetail"] = str(opts["imageDetail"]) if opts["imageDetail"] in ("high", "auto", "low") else "high"
+    opts["maxPages"] = max(1, min(12, int(opts["maxPages"] or 6)))
+    opts["timeoutSec"] = max(30, min(600, int(opts["timeoutSec"] or 180)))
+    opts["maxRetries"] = max(0, min(4, int(opts["maxRetries"] if opts["maxRetries"] is not None else 2)))
+    opts["compactOutput"] = bool(opts["compactOutput"])
+    opts["autoRepairJson"] = bool(opts["autoRepairJson"])
+    opts["customHint"] = str(opts["customHint"] or "").strip()[:1000]
+    _ = (provider, model)
+    return opts
+
+
+def _repair_json_syntax(candidate: str) -> str:
+    s = candidate
+    # Replace curly/smart double quotes & fullwidth quotes with ASCII "
+    s = s.translate(str.maketrans({
+        "\u201c": '"', "\u201d": '"', "\u201e": '"', "\u201f": '"', "\uff02": '"',
+        "\u2018": "'", "\u2019": "'", "\uff07": "'",
+    }))
+    # Fix fullwidth structural colon / comma right after quotes or numbers
+    s = re.sub(r'(["\d\]\}truefalsenull])\s*：\s*', r'\1:', s)
+    s = re.sub(r'(["\d\]\}truefalsenull])\s*，\s*(?=["\{\[\]])', r'\1,', s)
+    # Fix parentheses mistakenly used as object braces after a key: "foo":("a":1) -> "foo":{"a":1}
+    s = re.sub(r'(["\'])\s*:\s*\(\s*(?=["\'])', r'\1:{', s)
+    s = re.sub(r'(["\d]|true|false|null)\s*\)\s*(?=[,\}\]])', r'\1}', s)
+    # Fix mismatched single/double quote keys or string delimiters: "key': -> "key":, 'key": -> "key":
+    s = re.sub(r'"([A-Za-z_][A-Za-z0-9_]*)\'\s*:', r'"\1":', s)
+    s = re.sub(r'\'([A-Za-z_][A-Za-z0-9_]*)"\s*:', r'"\1":', s)
+    s = re.sub(r'\'([A-Za-z_][A-Za-z0-9_]*)\'\s*:', r'"\1":', s)
+    # Fix unquoted ASCII object keys: {beats: 4} -> {"beats": 4}
+    s = re.sub(r'([{\[,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:', r'\1"\2":', s)
+    # Fix simple mismatched empty string ":"," -> ":"",
+    s = re.sub(r':\s*",\s*"([A-Za-z_])', r':"", "\1', s)
+    # Remove trailing commas before } or ]
+    s = re.sub(r",\s*([}\]])", r"\1", s)
+    return s
+
+
+def _rescue_truncated_measures(text: str) -> tuple[dict | None, int]:
+    """Attempt to close a truncated JSON response right after the last complete measure object."""
+    m_key = text.find('"measures"')
+    if m_key == -1:
+        return None, 0
+    arr_start = text.find("[", m_key)
+    if arr_start == -1:
+        return None, 0
+
+    in_str = False
+    escape = False
+    depth = 0
+    last_complete_end = -1
+    complete_count = 0
+
+    for idx in range(arr_start + 1, len(text)):
+        ch = text[idx]
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_str:
+            escape = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if in_str:
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                last_complete_end = idx
+                complete_count += 1
+
+    if last_complete_end <= arr_start or complete_count == 0:
+        return None, 0
+
+    rebuilt = text[:last_complete_end + 1] + "]}"
+    rebuilt = re.sub(r",\s*([}\]])", r"\1", rebuilt)
+    try:
+        data = json.loads(rebuilt)
+        if isinstance(data, dict) and isinstance(data.get("measures"), list) and data["measures"]:
+            return data, complete_count
+    except json.JSONDecodeError:
+        pass
+    return None, 0
+
+
+def _extract_json(
+    text: str,
+    finish_reason: str = "",
+    model: str = "",
+    auto_repair: bool = True,
+) -> tuple[dict, list[str]]:
+    notes: list[str] = []
     # Strip any inline <think>...</think> blocks emitted by reasoning models
     cleaned = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL | re.IGNORECASE).strip()
     if not cleaned:
@@ -113,29 +235,55 @@ def _extract_json(text: str, finish_reason: str = "", model: str = "") -> dict:
         )
         raise ValueError(
             f"模型 {model or ''} 返回了空内容（{reason_hint}），未能解析出乐谱 JSON。"
-            "建议确认模型支持视觉识谱，或重试/更换为 deepseek-flash（非思考模式）/ gpt-4o / gemini-2.5-flash。"
+            "可在「高级设置」中关闭思考模式或提高 max_tokens 后重试。"
         )
-    m = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, re.DOTALL)
+    m = re.search(r"```(?:json)?\s*(\{.*)\s*```", cleaned, re.DOTALL)
     if m:
-        cleaned = m.group(1)
+        cleaned = m.group(1).strip()
     start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start == -1 or end == -1 or end <= start:
+    if start == -1:
         snippet = cleaned[:220].replace("\n", " ")
-        trunc = "（可能输出被截断，未闭合 JSON）" if finish_reason == "length" else ""
-        raise ValueError(f"模型未返回有效 JSON 对象{trunc}：{snippet}")
-    candidate = cleaned[start:end + 1]
-    try:
-        return json.loads(candidate)
-    except json.JSONDecodeError:
-        # Remove trailing commas before } or ] that some models emit
-        repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
+        raise ValueError(f"模型未返回有效 JSON 对象：{snippet}")
+    end = cleaned.rfind("}")
+    candidate = cleaned[start:end + 1] if end > start else cleaned[start:]
+
+    # 1. Strict parse first
+    if end > start:
         try:
-            return json.loads(repaired)
-        except json.JSONDecodeError as exc:
-            snippet = candidate[:220].replace("\n", " ")
-            trunc = "输出可能已达到 token 上限被截断。" if finish_reason == "length" else ""
-            raise ValueError(f"乐谱 JSON 解析失败（{exc.msg}）。{trunc}返回片段：{snippet}") from exc
+            return json.loads(candidate), notes
+        except json.JSONDecodeError:
+            pass
+
+    if not auto_repair:
+        snippet = candidate[:240].replace("\n", " ")
+        trunc = "输出可能已达到 token 上限被截断。" if finish_reason == "length" else ""
+        raise ValueError(f"乐谱 JSON 解析失败。{trunc}返回片段：{snippet}")
+
+    # 2. Trailing comma + syntax repair (smart quotes, fullwidth punct, mismatched quotes/parens)
+    repaired = _repair_json_syntax(candidate)
+    try:
+        data = json.loads(repaired)
+        notes.append("检测到模型输出含少量非标准引号/标点，已自动修复 JSON 语法，请对照原谱核对标题与符号。")
+        return data, notes
+    except json.JSONDecodeError as exc:
+        last_exc = exc
+
+    # 3. Partial-measure rescue if truncated mid-stream (e.g. finish_reason == "length")
+    rescued, rescued_count = _rescue_truncated_measures(repaired)
+    if rescued is not None:
+        notes.append(
+            f"模型输出被截断，已自动挽救前 {rescued_count} 个完整小节！"
+            "建议在「高级设置」中提高 max_tokens 或开启紧凑输出后重新识别，或对照原谱手动补齐末尾小节。"
+        )
+        return rescued, notes
+
+    snippet = candidate[:240].replace("\n", " ")
+    trunc = "输出可能已达到 token 上限被截断。" if finish_reason == "length" else ""
+    raise ValueError(
+        f"乐谱 JSON 解析失败（{last_exc.msg}）。{trunc}"
+        f"建议在「高级设置」中开启「强制 JSON 输出」、关闭思考模式或提高 max_tokens 后重试。"
+        f"返回片段：{snippet}"
+    ) from last_exc
 
 
 def _extract_message_text(message: dict) -> str:
@@ -269,14 +417,28 @@ async def _call_vision_model(
     api_key: str,
     base_url: str,
     model: str,
+    opts: dict,
+    use_json_mode: bool | None = None,
 ) -> tuple[str, str]:
     """Returns (raw_text, finish_reason) with defensive handling for DeepSeek thinking models & gateways."""
+    json_mode = opts["jsonMode"] if use_json_mode is None else use_json_mode
+    max_tokens = opts["maxTokens"]
+    temperature = opts["temperature"]
+    detail = opts["imageDetail"]
+    thinking_mode = opts["thinkingMode"]
+
     if provider == "gemini":
         endpoint = (
             f"{base_url.rstrip('/')}/models/{model}:generateContent?key={api_key.strip()}"
             if "generativelanguage" in base_url
             else f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key.strip()}"
         )
+        gen_cfg: dict = {
+            "temperature": temperature,
+            "maxOutputTokens": max(8192, min(65536, max_tokens)),
+        }
+        if json_mode:
+            gen_cfg["responseMimeType"] = "application/json"
         resp = await client.post(
             endpoint,
             json={
@@ -289,11 +451,7 @@ async def _call_vision_model(
                         ]
                     }
                 ],
-                "generationConfig": {
-                    "temperature": 0.1,
-                    "responseMimeType": "application/json",
-                    "maxOutputTokens": 16384,
-                },
+                "generationConfig": gen_cfg,
             },
         )
         if resp.status_code >= 400:
@@ -312,29 +470,36 @@ async def _call_vision_model(
     headers = {"Authorization": f"Bearer {api_key.strip()}", "Content-Type": "application/json"}
     is_deepseek_like = provider == "deepseek" or "deepseek" in model.lower()
 
+    img_url_obj: dict = {"url": f"data:image/jpeg;base64,{b64_img}"}
+    if detail in ("high", "auto", "low"):
+        img_url_obj["detail"] = detail
+
     payload: dict = {
         "model": model,
-        "temperature": 0.1,
-        "max_tokens": 16384,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
         "messages": [
             {"role": "system", "content": OMR_SYSTEM_PROMPT},
             {
                 "role": "user",
                 "content": [
                     {"type": "text", "text": user_prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_img}", "detail": "high"}},
+                    {"type": "image_url", "image_url": img_url_obj},
                 ],
             },
         ],
     }
-    # DeepSeek Flash / V4 vision enables thinking mode by default, which can burn the entire max_tokens
-    # budget inside reasoning_content and leave message.content empty (""). Disable thinking for direct JSON OMR.
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
     if is_deepseek_like:
-        payload["thinking"] = {"type": "disabled"}
+        if thinking_mode == "disabled":
+            payload["thinking"] = {"type": "disabled"}
+        elif thinking_mode == "enabled":
+            payload["thinking"] = {"type": "enabled"}
 
     async def _post_with_fallbacks(cur_payload: dict) -> httpx.Response:
         r = await client.post(url, headers=headers, json=cur_payload)
-        for _ in range(4):
+        for _ in range(6):
             if r.status_code != 400:
                 break
             err_low = (r.text or "").lower()
@@ -342,8 +507,13 @@ async def _call_vision_model(
             if "thinking" in cur_payload and "thinking" in err_low:
                 cur_payload.pop("thinking", None)
                 changed = True
+            elif "response_format" in cur_payload and ("response_format" in err_low or "json_object" in err_low):
+                cur_payload.pop("response_format", None)
+                changed = True
             elif "max_tokens" in cur_payload and "max_tokens" in err_low:
-                if cur_payload["max_tokens"] > 8192:
+                if cur_payload["max_tokens"] > 16384:
+                    cur_payload["max_tokens"] = 16384
+                elif cur_payload["max_tokens"] > 8192:
                     cur_payload["max_tokens"] = 8192
                 else:
                     cur_payload.pop("max_tokens", None)
@@ -379,7 +549,11 @@ async def _call_vision_model(
     reasoning = str(msg_obj.get("reasoning_content") or "")
 
     if not text.strip():
-        # Some reasoning models finish writing JSON inside reasoning_content or exhaust max_tokens while thinking
+        # DeepSeek json_object sanitization replaces invalid JSON with spaces — retry once without json_mode!
+        if json_mode and not reasoning.strip():
+            return await _call_vision_model(
+                client, b64_img, user_prompt, provider, api_key, base_url, model, opts, use_json_mode=False
+            )
         if reasoning.strip() and "{" in reasoning and '"measures"' in reasoning:
             return reasoning, finish_reason
         if reasoning.strip():
@@ -389,7 +563,7 @@ async def _call_vision_model(
                 else "模型仅输出了思考过程，未输出 JSON 正文。"
             )
             raise ValueError(
-                f"{label}（{model}）{hint} 请检查所选模型或网关是否支持关闭 thinking / 提高 max_tokens。"
+                f"{label}（{model}）{hint} 请在「高级设置」中关闭思考模式或提高 max_tokens。"
             )
 
     return text, finish_reason
@@ -404,34 +578,37 @@ async def recognize_score_ai_vision(
     provider: str = "openai",
     save_preview_dir: Path | None = None,
     preview_url_prefix: str = "",
+    options: dict | None = None,
 ) -> OmrResult:
     if not api_key.strip():
         raise ValueError("AI 视觉识谱需要提供有效的 API Key。")
 
-    # Higher fidelity page limit & crisp image resolution so tiny grace notes / 1. / 2. / ~ / v remain sharp!
-    images = rasterize_input_to_images(data, filename, max_pages=6)
+    opts = _merge_options(options, provider, model)
+    images = rasterize_input_to_images(data, filename, max_pages=opts["maxPages"])
     preview_urls: list[str] = []
     b64_images: list[str] = []
 
     if save_preview_dir is not None:
         save_preview_dir.mkdir(parents=True, exist_ok=True)
 
+    max_w = opts["imageMaxWidth"]
+    jpeg_q = opts["imageQuality"]
     for p_idx, img in enumerate(images):
         if save_preview_dir is not None:
             pname = f"omr_ai_{uuid.uuid4().hex[:8]}_p{p_idx + 1}.png"
             img.save(save_preview_dir / pname, format="PNG")
             preview_urls.append(f"{preview_url_prefix}/{pname}")
         send_img = img
-        if send_img.width > 2200:
-            ratio = 2200 / send_img.width
-            send_img = send_img.resize((2200, int(send_img.height * ratio)))
+        if send_img.width > max_w:
+            ratio = max_w / send_img.width
+            send_img = send_img.resize((max_w, int(send_img.height * ratio)))
         buf = io.BytesIO()
-        send_img.save(buf, format="JPEG", quality=92)
+        send_img.save(buf, format="JPEG", quality=jpeg_q)
         b64_images.append(base64.b64encode(buf.getvalue()).decode("ascii"))
 
-    # Process page-by-page so long multi-page scores never truncate mid-JSON and cross-page volta brackets stay linked!
     part_id = "part_1"
     all_measures: list[Measure] = []
+    all_warnings: list[str] = []
     total_notes = 0
     detected_title = filename.rsplit(".", 1)[0]
     detected_subtitle = "AI 视觉识别乐谱"
@@ -444,23 +621,70 @@ async def recognize_score_ai_vision(
     repeat_count = 0
     volta_count = 0
 
-    async with httpx.AsyncClient(timeout=180.0) as client:
+    compact_clause = (
+        " Use compact sparse JSON: OMIT every null, false, empty array [], and default field (e.g. skip alter:0, tiedToNext:false, repeatStart:false, repeatEnd:false, repeatTimes:2, bass:[] for single staff)."
+        if opts["compactOutput"]
+        else ""
+    )
+    hint_clause = f" Extra user note: {opts['customHint']}" if opts["customHint"] else ""
+
+    async with httpx.AsyncClient(timeout=float(opts["timeoutSec"])) as client:
         for p_idx, b64 in enumerate(b64_images):
             if p_idx == 0:
-                prompt = (
-                    "Transcribe page 1 of this sheet music completely. "
-                    "Be sure NOT to omit any intro measures, rest bars, repeat signs (||: / :||), "
+                base_prompt = (
+                    "Transcribe page 1 of this sheet music completely into valid strict ASCII JSON. "
+                    "Do NOT omit intro measures, rest bars, repeat signs (||: / :||), "
                     "volta endings (1. / 2. including wide multi-measure brackets), intro parentheses, grace notes, or ornaments."
+                    f"{compact_clause}{hint_clause}"
                 )
             else:
-                prompt = (
-                    f"Transcribe page {p_idx + 1} continuing from previous pages. "
+                base_prompt = (
+                    f"Transcribe page {p_idx + 1} continuing from previous pages into valid strict ASCII JSON. "
                     f"Context: keySignature={default_key}, timeSignature={default_ts.beats}/{default_ts.beatType}, clef={clef}, "
                     f"openVoltaEnding={open_ending_num or 'none'}. "
                     "If an ending bracket continues from the previous page, mark those measures as position 'middle' until 'end'."
+                    f"{compact_clause}{hint_clause}"
                 )
-            raw_text, finish_reason = await _call_vision_model(client, b64, prompt, provider, api_key, base_url, model)
-            parsed = _extract_json(raw_text, finish_reason=finish_reason, model=model)
+
+            parsed: dict | None = None
+            repair_notes: list[str] = []
+            last_err: Exception | None = None
+            attempts = 1 + opts["maxRetries"]
+
+            for attempt in range(attempts):
+                prompt = base_prompt if attempt == 0 else (
+                    base_prompt
+                    + " CRITICAL: Output strictly valid JSON using ONLY straight ASCII double quotes \" and curly braces {}. Omit all null/false/empty fields to keep output short and complete."
+                )
+                try:
+                    raw_text, finish_reason = await _call_vision_model(
+                        client, b64, prompt, provider, api_key, base_url, model, opts
+                    )
+                    parsed, repair_notes = _extract_json(
+                        raw_text,
+                        finish_reason=finish_reason,
+                        model=model,
+                        auto_repair=opts["autoRepairJson"],
+                    )
+                    break
+                except (httpx.TimeoutException, httpx.TransportError) as net_err:
+                    last_err = ValueError(f"第 {p_idx + 1} 页网络/超时错误：{net_err}")
+                    if attempt + 1 < attempts:
+                        await asyncio.sleep(1.2 * (attempt + 1))
+                except Exception as exc:
+                    last_err = exc
+                    msg_low = str(exc).lower()
+                    # Don't waste retries on auth/quota/bad-key 401/403/404 errors
+                    if any(code in msg_low for code in ("(401)", "(403)", "(404)", "api key")):
+                        raise
+                    if attempt + 1 < attempts:
+                        await asyncio.sleep(0.8 * (attempt + 1))
+
+            if parsed is None:
+                raise last_err or ValueError(f"第 {p_idx + 1} 页识别失败")
+
+            for rn in repair_notes:
+                all_warnings.append(f"第 {p_idx + 1} 页：{rn}")
 
             if p_idx == 0:
                 detected_title = str(parsed.get("title") or detected_title)
@@ -469,10 +693,11 @@ async def recognize_score_ai_vision(
                 detected_composer = str(parsed.get("composer") or "")
                 default_tempo = max(20.0, min(320.0, float(parsed.get("defaultTempo", 96) or 96)))
                 ts_raw = parsed.get("defaultTimeSignature") or {}
-                default_ts = TimeSignature(
-                    beats=max(1, min(16, int(ts_raw.get("beats", 4) or 4))),
-                    beatType=max(1, min(16, int(ts_raw.get("beatType", 4) or 4))),
-                )
+                if isinstance(ts_raw, dict):
+                    default_ts = TimeSignature(
+                        beats=max(1, min(16, int(ts_raw.get("beats", 4) or 4))),
+                        beatType=max(1, min(16, int(ts_raw.get("beatType", 4) or 4))),
+                    )
                 default_key = max(-7, min(7, int(parsed.get("defaultKeySignature", 0) or 0)))
                 c_raw = parsed.get("clef", "treble")
                 if c_raw in ("treble", "bass", "grand", "alto"):
@@ -504,7 +729,6 @@ async def recognize_score_ai_vision(
                     elif ending_obj.position in ("end", "single"):
                         open_ending_num = None
                 elif open_ending_num is not None:
-                    # Keep multi-measure bracket continuous even if model forgot to repeat "middle"
                     if rep_e:
                         ending_obj = VoltaEnding(numbers=open_ending_num, position="end", openRight=False)
                         open_ending_num = None
@@ -565,7 +789,6 @@ async def recognize_score_ai_vision(
     if not all_measures:
         raise ValueError("AI 视觉模型返回了空小节列表，请检查图片清晰度或更换视觉模型。")
 
-    # Ensure final measure has final barline unless it's a repeat-end
     if not all_measures[-1].repeatEnd:
         all_measures[-1].barline = "final"
 
@@ -580,14 +803,15 @@ async def recognize_score_ai_vision(
         measures=all_measures,
     )
 
+    summary = (
+        f"AI 视觉识别完成（共 {len(b64_images)} 页）：识别 {len(all_measures)} 个小节、{total_notes} 个音符、"
+        f"{repeat_count} 处反复记号、{volta_count} 处一/二房子标记。应用后可开启「对照原谱」边看边校对微调。"
+    )
     return OmrResult(
         score=score,
         engine=f"ai-vision:{provider}/{model}",
         confidence=0.92,
-        warnings=[
-            f"AI 视觉识别完成（共 {len(b64_images)} 页）：识别 {len(all_measures)} 个小节、{total_notes} 个音符、"
-            f"{repeat_count} 处反复记号、{volta_count} 处一/二房子标记。应用后可开启「对照原谱」边看边校对微调。"
-        ],
+        warnings=[summary, *all_warnings],
         previewImages=preview_urls,
         detectedStaffCount=len(all_measures),
         detectedNoteCount=total_notes,

@@ -77,6 +77,7 @@ export const api = {
       apiKey?: string;
       baseUrl?: string;
       model?: string;
+      options?: Record<string, unknown>;
     }
   ): Promise<OmrResult> {
     const fd = new FormData();
@@ -86,6 +87,7 @@ export const api = {
     if (opts.apiKey) fd.append("apiKey", opts.apiKey);
     if (opts.baseUrl) fd.append("baseUrl", opts.baseUrl);
     if (opts.model) fd.append("model", opts.model);
+    if (opts.options) fd.append("options", JSON.stringify(opts.options));
     return reqJson<OmrResult>(`/api/projects/${projectId}/import/omr`, {
       method: "POST",
       body: fd,

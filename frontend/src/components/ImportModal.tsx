@@ -3,9 +3,13 @@ import {
   AlertTriangle,
   AudioLines,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cpu,
   FileCode2,
   Image as ImageIcon,
+  RotateCcw,
+  SlidersHorizontal,
   Sparkles,
   Upload,
   X,
@@ -21,15 +25,56 @@ interface ImportModalProps {
 
 type ImportTab = "omr" | "digital" | "audio-transcribe";
 
-const STORAGE_KEY_AI = "scorecut_ai_vision_cfg_v1";
+const STORAGE_KEY_AI = "scorecut_ai_vision_cfg_v2";
+const STORAGE_KEY_AI_LEGACY = "scorecut_ai_vision_cfg_v1";
 
 type AiProvider = "openai" | "deepseek" | "gemini";
+
+interface AiAdvancedSettings {
+  thinkingMode: "disabled" | "auto" | "enabled";
+  jsonMode: boolean;
+  maxTokens: number;
+  temperature: number;
+  imageMaxWidth: number;
+  imageQuality: number;
+  imageDetail: "high" | "auto" | "low";
+  maxPages: number;
+  timeoutSec: number;
+  maxRetries: number;
+  compactOutput: boolean;
+  autoRepairJson: boolean;
+  customHint: string;
+}
+
+const DEFAULT_ADVANCED: AiAdvancedSettings = {
+  thinkingMode: "disabled",
+  jsonMode: true,
+  maxTokens: 16384,
+  temperature: 0,
+  imageMaxWidth: 2200,
+  imageQuality: 92,
+  imageDetail: "high",
+  maxPages: 6,
+  timeoutSec: 180,
+  maxRetries: 2,
+  compactOutput: true,
+  autoRepairJson: true,
+  customHint: "",
+};
+
+interface SavedAiConfig {
+  provider: AiProvider;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+  advanced: AiAdvancedSettings;
+}
 
 const AI_PROVIDER_PRESETS: Record<AiProvider, { baseUrl: string; model: string; hint: string }> = {
   deepseek: {
     baseUrl: "https://api.deepseek.com/v1",
     model: "deepseek-flash",
-    hint: "推荐使用 DeepSeek 视觉模型 deepseek-flash（已自动关闭默认思考模式避免 JSON 正文为空），也兼容硅基流动 / 本地 Ollama 的 DeepSeek-VL2",
+    hint: "推荐使用 DeepSeek 视觉模型 deepseek-flash（已默认开启强制 JSON + 关闭思考 + 紧凑输出），也兼容硅基流动 / 本地 Ollama 的 DeepSeek-VL2",
   },
   openai: {
     baseUrl: "https://api.openai.com/v1",
@@ -43,15 +88,30 @@ const AI_PROVIDER_PRESETS: Record<AiProvider, { baseUrl: string; model: string; 
   },
 };
 
-function loadSavedAiConfig(): {
-  provider: AiProvider;
-  baseUrl: string;
-  model: string;
-  apiKey: string;
-} {
+function loadSavedAiConfig(): SavedAiConfig {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_AI);
-    if (raw) return JSON.parse(raw);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        provider: parsed.provider ?? "deepseek",
+        baseUrl: parsed.baseUrl ?? AI_PROVIDER_PRESETS.deepseek.baseUrl,
+        model: parsed.model ?? AI_PROVIDER_PRESETS.deepseek.model,
+        apiKey: parsed.apiKey ?? "",
+        advanced: { ...DEFAULT_ADVANCED, ...(parsed.advanced ?? {}) },
+      };
+    }
+    const legacy = localStorage.getItem(STORAGE_KEY_AI_LEGACY);
+    if (legacy) {
+      const p = JSON.parse(legacy);
+      return {
+        provider: p.provider ?? "deepseek",
+        baseUrl: p.baseUrl ?? AI_PROVIDER_PRESETS.deepseek.baseUrl,
+        model: p.model === "deepseek-chat" ? "deepseek-flash" : (p.model ?? AI_PROVIDER_PRESETS.deepseek.model),
+        apiKey: p.apiKey ?? "",
+        advanced: { ...DEFAULT_ADVANCED },
+      };
+    }
   } catch {
     // ignore
   }
@@ -60,6 +120,7 @@ function loadSavedAiConfig(): {
     baseUrl: AI_PROVIDER_PRESETS.deepseek.baseUrl,
     model: AI_PROVIDER_PRESETS.deepseek.model,
     apiKey: "",
+    advanced: { ...DEFAULT_ADVANCED },
   };
 }
 
@@ -73,7 +134,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
 
   const [tab, setTab] = useState<ImportTab>("omr");
   const [omrMode, setOmrMode] = useState<"local" | "ai-vision">("local");
-  const [aiCfg, setAiCfg] = useState(loadSavedAiConfig);
+  const [aiCfg, setAiCfg] = useState<SavedAiConfig>(loadSavedAiConfig);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [omrResult, setOmrResult] = useState<OmrResult | null>(null);
@@ -83,14 +145,22 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
 
   if (!open || !project) return null;
 
-  const persistAiCfg = (patch: Partial<typeof aiCfg>) => {
-    const next = { ...aiCfg, ...patch };
+  const persistAiCfg = (patch: Partial<SavedAiConfig>) => {
+    const next: SavedAiConfig = {
+      ...aiCfg,
+      ...patch,
+      advanced: patch.advanced ? { ...aiCfg.advanced, ...patch.advanced } : aiCfg.advanced,
+    };
     setAiCfg(next);
     try {
       localStorage.setItem(STORAGE_KEY_AI, JSON.stringify(next));
     } catch {
       // ignore
     }
+  };
+
+  const persistAdvanced = (patch: Partial<AiAdvancedSettings>) => {
+    persistAiCfg({ advanced: { ...aiCfg.advanced, ...patch } });
   };
 
   const handleOmrFile = async (file: File) => {
@@ -104,6 +174,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
         apiKey: aiCfg.apiKey,
         baseUrl: aiCfg.baseUrl,
         model: aiCfg.model,
+        options: omrMode === "ai-vision" ? (aiCfg.advanced as unknown as Record<string, unknown>) : undefined,
       });
       setOmrResult(res);
     } catch (err) {
@@ -332,6 +403,214 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose }) => {
                   </div>
                   <div className="text-[10px] text-zinc-500">
                     {AI_PROVIDER_PRESETS[aiCfg.provider]?.hint}
+                  </div>
+
+                  {/* Collapsible Advanced Settings */}
+                  <div className="pt-1 border-t border-[#22293b]">
+                    <div className="flex items-center justify-between">
+                      <button
+                        type="button"
+                        onClick={() => setShowAdvanced((v) => !v)}
+                        className="flex items-center gap-1.5 text-[11px] font-medium text-blue-300 hover:text-blue-200 transition"
+                      >
+                        <SlidersHorizontal className="w-3.5 h-3.5" />
+                        高级设置（提高识别容错率）
+                        {showAdvanced ? (
+                          <ChevronUp className="w-3.5 h-3.5" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                      {showAdvanced && (
+                        <button
+                          type="button"
+                          onClick={() => persistAiCfg({ advanced: { ...DEFAULT_ADVANCED } })}
+                          className="flex items-center gap-1 text-[10px] text-zinc-400 hover:text-zinc-200"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          恢复推荐
+                        </button>
+                      )}
+                    </div>
+
+                    {showAdvanced && (
+                      <div className="mt-2.5 p-3 rounded-md bg-[#0b0e15] border border-[#22293b] space-y-3">
+                        <div className="grid grid-cols-3 gap-2">
+                          <div>
+                            <label className="block text-[10px] text-zinc-400 mb-1">思考模式 (DeepSeek)</label>
+                            <select
+                              value={aiCfg.advanced.thinkingMode}
+                              onChange={(e) =>
+                                persistAdvanced({
+                                  thinkingMode: e.target.value as AiAdvancedSettings["thinkingMode"],
+                                })
+                              }
+                              className="w-full bg-[#121622] border border-[#2a3145] rounded px-2 py-1 text-[11px] text-zinc-200"
+                            >
+                              <option value="disabled">关闭 (推荐·防截断)</option>
+                              <option value="auto">由模型决定</option>
+                              <option value="enabled">开启 (需高 token)</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-zinc-400 mb-1">最大输出 Token</label>
+                            <select
+                              value={aiCfg.advanced.maxTokens}
+                              onChange={(e) => persistAdvanced({ maxTokens: Number(e.target.value) })}
+                              className="w-full bg-[#121622] border border-[#2a3145] rounded px-2 py-1 text-[11px] text-zinc-200 font-mono"
+                            >
+                              <option value={8192}>8192</option>
+                              <option value={16384}>16384 (推荐)</option>
+                              <option value={32768}>32768</option>
+                              <option value={65536}>65536</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-zinc-400 mb-1">
+                              采样温度 ({aiCfg.advanced.temperature.toFixed(2)})
+                            </label>
+                            <input
+                              type="range"
+                              min={0}
+                              max={0.5}
+                              step={0.05}
+                              value={aiCfg.advanced.temperature}
+                              onChange={(e) => persistAdvanced({ temperature: Number(e.target.value) })}
+                              className="w-full mt-1.5"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2">
+                          <div>
+                            <label className="block text-[10px] text-zinc-400 mb-1">图片最大宽度</label>
+                            <select
+                              value={aiCfg.advanced.imageMaxWidth}
+                              onChange={(e) => persistAdvanced({ imageMaxWidth: Number(e.target.value) })}
+                              className="w-full bg-[#121622] border border-[#2a3145] rounded px-2 py-1 text-[11px] text-zinc-200 font-mono"
+                            >
+                              <option value={1400}>1400 px (快)</option>
+                              <option value={1800}>1800 px</option>
+                              <option value={2200}>2200 px (推荐)</option>
+                              <option value={2800}>2800 px (超清)</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-zinc-400 mb-1">JPEG 压缩质量</label>
+                            <select
+                              value={aiCfg.advanced.imageQuality}
+                              onChange={(e) => persistAdvanced({ imageQuality: Number(e.target.value) })}
+                              className="w-full bg-[#121622] border border-[#2a3145] rounded px-2 py-1 text-[11px] text-zinc-200 font-mono"
+                            >
+                              <option value={75}>75 (省流量)</option>
+                              <option value={85}>85</option>
+                              <option value={92}>92 (推荐)</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-zinc-400 mb-1">图片识别细节</label>
+                            <select
+                              value={aiCfg.advanced.imageDetail}
+                              onChange={(e) =>
+                                persistAdvanced({
+                                  imageDetail: e.target.value as AiAdvancedSettings["imageDetail"],
+                                })
+                              }
+                              className="w-full bg-[#121622] border border-[#2a3145] rounded px-2 py-1 text-[11px] text-zinc-200"
+                            >
+                              <option value="high">high (推荐·看清倚音)</option>
+                              <option value="auto">auto</option>
+                              <option value="low">low (省 token)</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2">
+                          <div>
+                            <label className="block text-[10px] text-zinc-400 mb-1">最大识别页数</label>
+                            <select
+                              value={aiCfg.advanced.maxPages}
+                              onChange={(e) => persistAdvanced({ maxPages: Number(e.target.value) })}
+                              className="w-full bg-[#121622] border border-[#2a3145] rounded px-2 py-1 text-[11px] text-zinc-200 font-mono"
+                            >
+                              {[1, 2, 4, 6, 8, 10].map((n) => (
+                                <option key={n} value={n}>
+                                  最多 {n} 页
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-zinc-400 mb-1">单页超时 (秒)</label>
+                            <select
+                              value={aiCfg.advanced.timeoutSec}
+                              onChange={(e) => persistAdvanced({ timeoutSec: Number(e.target.value) })}
+                              className="w-full bg-[#121622] border border-[#2a3145] rounded px-2 py-1 text-[11px] text-zinc-200 font-mono"
+                            >
+                              <option value={90}>90s</option>
+                              <option value={180}>180s (推荐)</option>
+                              <option value={300}>300s</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-zinc-400 mb-1">失败自动重试</label>
+                            <select
+                              value={aiCfg.advanced.maxRetries}
+                              onChange={(e) => persistAdvanced({ maxRetries: Number(e.target.value) })}
+                              className="w-full bg-[#121622] border border-[#2a3145] rounded px-2 py-1 text-[11px] text-zinc-200 font-mono"
+                            >
+                              <option value={0}>不重试</option>
+                              <option value={1}>1 次</option>
+                              <option value={2}>2 次 (推荐)</option>
+                              <option value={3}>3 次</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 pt-0.5 text-[11px] text-zinc-300">
+                          <label className="flex items-center gap-1.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={aiCfg.advanced.jsonMode}
+                              onChange={(e) => persistAdvanced({ jsonMode: e.target.checked })}
+                              className="rounded accent-blue-500"
+                            />
+                            <span>强制 JSON 模式（防中文引号/错括号）</span>
+                          </label>
+                          <label className="flex items-center gap-1.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={aiCfg.advanced.compactOutput}
+                              onChange={(e) => persistAdvanced({ compactOutput: e.target.checked })}
+                              className="rounded accent-blue-500"
+                            />
+                            <span>紧凑输出（省 ~70% token 防截断）</span>
+                          </label>
+                          <label className="flex items-center gap-1.5 cursor-pointer col-span-2">
+                            <input
+                              type="checkbox"
+                              checked={aiCfg.advanced.autoRepairJson}
+                              onChange={(e) => persistAdvanced({ autoRepairJson: e.target.checked })}
+                              className="rounded accent-blue-500"
+                            />
+                            <span>JSON 容错修复（自动修正引号/括号/尾逗号，截断时挽救已识别小节）</span>
+                          </label>
+                        </div>
+
+                        <div>
+                          <label className="block text-[10px] text-zinc-400 mb-1">
+                            自定义识谱补充提示（可选）
+                          </label>
+                          <textarea
+                            rows={2}
+                            value={aiCfg.advanced.customHint}
+                            onChange={(e) => persistAdvanced({ customHint: e.target.value })}
+                            placeholder="例如：这是竹笛简谱 1=G，前两行是前奏，含跨小节 1、2 房子与波音，请不要漏前奏。"
+                            className="w-full bg-[#121622] border border-[#2a3145] rounded px-2 py-1.5 text-[11px] text-zinc-200 placeholder-zinc-600"
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </div>
               )}

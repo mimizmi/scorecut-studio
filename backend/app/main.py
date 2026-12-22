@@ -152,6 +152,7 @@ async def api_import_omr(
     apiKey: str = Form(""),
     baseUrl: str = Form("https://api.openai.com/v1"),
     model: str = Form("gpt-4o"),
+    options: str = Form("{}"),
 ) -> OmrResult:
     proj = load_project(project_id)
     if not proj:
@@ -167,6 +168,11 @@ async def api_import_omr(
 
     try:
         if mode == "ai-vision":
+            import json as _json
+            try:
+                parsed_opts = _json.loads(options) if options else {}
+            except Exception:
+                parsed_opts = {}
             return await recognize_score_ai_vision(
                 data=data,
                 filename=fname,
@@ -176,6 +182,7 @@ async def api_import_omr(
                 provider=provider,
                 save_preview_dir=preview_dir,
                 preview_url_prefix=preview_prefix,
+                options=parsed_opts,
             )
         return recognize_score_local(
             data=data,
