@@ -71,6 +71,9 @@ pnpm dev
 
 # 指定版本号
 .\release.ps1 -Version 1.2.0 -Notes "更新说明"
+
+# 若本地网络上传 200MB+ 安装包超时，可改用 GitHub Actions 云端 Windows 打包直传
+.\release.ps1 -Bump patch -Cloud -Notes "云端构建发版说明"
 ```
 
 此外也提供了 [.github/workflows/release.yml](.github/workflows/release.yml) 供需要时在 GitHub Actions 页面手动触发云端 Windows 构建发版。

@@ -13,7 +13,8 @@ param(
   [string]$Bump = "",
   [string]$Notes = "",
   [switch]$Draft,
-  [switch]$SkipBuild
+  [switch]$SkipBuild,
+  [switch]$Cloud
 )
 
 $ErrorActionPreference = "Stop"
@@ -82,7 +83,23 @@ if ($Version -ne $CurrentVer) {
   Write-Host "[1/5] 保持版本号 $Version" -ForegroundColor Green
 }
 
-# 3. Build Windows installer + latest.yml + blockmap
+# 3. Cloud Release Mode (GitHub Actions Windows runner — avoids slow home-network 238MB upload timeouts!)
+if ($Cloud) {
+  Write-Host "[2/3] 提交版本号与 Tag $Tag..." -ForegroundColor Green
+  git add -A
+  $status = git status --porcelain
+  if ($status) { git commit -m "release: $Tag" }
+  git tag -a $Tag -m "ScoreCut Studio $Tag"
+  git push origin HEAD
+  git push origin $Tag
+  Write-Host "[3/3] 触发 GitHub Actions 云端 Windows 打包并发布 Release $Tag..." -ForegroundColor Green
+  $ReleaseNotes = if ($Notes) { $Notes } else { "ScoreCut Studio $Tag 更新版本（支持客户端内一键自动检测与更新）。" }
+  gh workflow run release.yml -f version="$Version" -f notes="$ReleaseNotes"
+  Write-Host "已触发云端发版！查看进度：gh run watch 或访问 https://github.com/mimizmi/scorecut-studio/actions" -ForegroundColor Yellow
+  exit 0
+}
+
+# 3. Local Build Windows installer + latest.yml + blockmap
 if (-not $SkipBuild) {
   Write-Host "[2/5] 构建桌面客户端安装包与 latest.yml..." -ForegroundColor Green
   & "$Root\build-desktop.ps1"

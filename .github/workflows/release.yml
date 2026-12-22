@@ -36,6 +36,7 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+          python-version: "3.13"
 
       - name: Install FFmpeg
         uses: FedericoCarboni/setup-ffmpeg@v3
@@ -111,9 +112,14 @@ jobs:
           $v = (Get-Content desktop/package.json -Raw -Encoding UTF8 | ConvertFrom-Json).version
           $tag = "v$v"
           $notes = if ("${{ github.event.inputs.notes }}") { "${{ github.event.inputs.notes }}" } else { "ScoreCut Studio $tag" }
-          gh release create $tag `
-            "dist-desktop/ScoreCut-Studio-Setup-$v.exe" `
-            "dist-desktop/ScoreCut-Studio-Setup-$v.exe.blockmap" `
-            "dist-desktop/latest.yml" `
-            --title "ScoreCut Studio $tag" `
-            --notes $notes
+          $assets = @(
+            "dist-desktop/ScoreCut-Studio-Setup-$v.exe",
+            "dist-desktop/ScoreCut-Studio-Setup-$v.exe.blockmap",
+            "dist-desktop/latest.yml"
+          )
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --clobber
+          } else {
+            gh release create $tag @assets --title "ScoreCut Studio $tag" --notes $notes
+          }
