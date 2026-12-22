@@ -1,0 +1,73 @@
+{
+  "name": "scorecut-desktop",
+  "productName": "ScoreCut Studio",
+  "version": "1.0.0",
+  "description": "ScoreCut Studio - 谱影动态曲谱剪辑与跟奏视频制作桌面客户端",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "pack:dir": "electron-builder --win dir",
+    "pack:win": "electron-builder --win nsis dir"
+  },
+  "devDependencies": {
+    "electron": "34.5.8",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.scorecut.studio",
+    "productName": "ScoreCut Studio",
+    "copyright": "Copyright © 2026 ScoreCut Studio",
+    "directories": {
+      "output": "../dist-desktop",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "updater.js",
+      "splash.html",
+      "package.json",
+      "build/icon.png"
+    ],
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "mimizmi",
+        "repo": "scorecut-studio",
+        "releaseType": "release"
+      }
+    ],
+    "extraResources": [
+      {
+        "from": "resources/backend",
+        "to": "backend"
+      },
+      {
+        "from": "resources/frontend_dist",
+        "to": "frontend_dist"
+      },
+      {
+        "from": "resources/bin",
+        "to": "bin"
+      }
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "dir"
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "ScoreCut-Studio-Setup-${version}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "ScoreCut Studio"
+    }
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
+  }
+}

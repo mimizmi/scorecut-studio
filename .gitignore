@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Build & packaging outputs
+frontend/dist/
+desktop/resources/
+desktop/build/icon.png
+desktop/build/icon.ico
+backend/build_pyi/
+dist-desktop/
+dist/
+build/
+
+# User project data & generated media/exports (never commit personal files!)
+backend/data/
+*.mp4
+*.wav
+*.mp3
+*.flac
+*.m4a
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs & OS junk
+*.log
+*.tsbuildinfo
+.DS_Store
+Thumbs.db

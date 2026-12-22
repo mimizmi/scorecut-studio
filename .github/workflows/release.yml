@@ -1,0 +1,119 @@
+name: Build Windows Desktop Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.1, blank to use desktop/package.json)"
+        required: false
+        type: string
+      notes:
+        description: "Release notes"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup uv & Python 3.13
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install FFmpeg
+        uses: FedericoCarboni/setup-ffmpeg@v3
+
+      - name: Install backend & frontend & desktop deps
+        shell: pwsh
+        run: |
+          cd backend; uv sync --frozen; cd ..
+          cd frontend; pnpm install --frozen-lockfile; cd ..
+          cd desktop; npm ci; cd ..
+
+      - name: Optional version override
+        shell: pwsh
+        if: ${{ github.event.inputs.version != '' }}
+        run: |
+          $v = "${{ github.event.inputs.version }}".TrimStart("v", "V")
+          foreach ($p in @("desktop/package.json", "frontend/package.json")) {
+            $raw = Get-Content $p -Raw -Encoding UTF8
+            $raw = [regex]::Replace($raw, '("version"\s*:\s*")[^"]+(")', "`${1}$v`${2}", 1)
+            [System.IO.File]::WriteAllText($p, $raw, [System.Text.UTF8Encoding]::new($false))
+          }
+
+      - name: Build desktop client
+        shell: pwsh
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: |
+          cd frontend; pnpm build; cd ..
+          cd backend; uv run python ../desktop/scripts/make_icon.py
+          uv run pyinstaller --noconfirm --clean --onedir --noconsole `
+            --name scorecut-backend `
+            --distpath ../desktop/resources `
+            --workpath build_pyi `
+            --specpath build_pyi `
+            --hidden-import uvicorn.logging `
+            --hidden-import uvicorn.loops `
+            --hidden-import uvicorn.loops.auto `
+            --hidden-import uvicorn.protocols `
+            --hidden-import uvicorn.protocols.http `
+            --hidden-import uvicorn.protocols.http.auto `
+            --hidden-import uvicorn.protocols.http.h11_impl `
+            --hidden-import uvicorn.protocols.http.httptools_impl `
+            --hidden-import uvicorn.protocols.websockets `
+            --hidden-import uvicorn.protocols.websockets.auto `
+            --hidden-import uvicorn.protocols.websockets.websockets_impl `
+            --hidden-import uvicorn.lifespan `
+            --hidden-import uvicorn.lifespan.on `
+            --hidden-import websockets `
+            --hidden-import websockets.legacy `
+            --hidden-import websockets.legacy.server `
+            --hidden-import multipart `
+            --hidden-import python_multipart `
+            --exclude-module onnxruntime `
+            --exclude-module pymupdf4llm `
+            --exclude-module pymupdf_layout `
+            --exclude-module networkx `
+            --exclude-module tkinter `
+            --exclude-module matplotlib `
+            desktop_entry.py
+          Move-Item -Path ../desktop/resources/scorecut-backend -Destination ../desktop/resources/backend
+          cd ..
+          Copy-Item -Recurse frontend/dist desktop/resources/frontend_dist
+          New-Item -ItemType Directory -Force -Path desktop/resources/bin | Out-Null
+          Copy-Item -Force (Get-Command ffmpeg).Source desktop/resources/bin/ffmpeg.exe
+          cd desktop
+          npx electron-builder --win nsis dir --publish never
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = (Get-Content desktop/package.json -Raw -Encoding UTF8 | ConvertFrom-Json).version
+          $tag = "v$v"
+          $notes = if ("${{ github.event.inputs.notes }}") { "${{ github.event.inputs.notes }}" } else { "ScoreCut Studio $tag" }
+          gh release create $tag `
+            "dist-desktop/ScoreCut-Studio-Setup-$v.exe" `
+            "dist-desktop/ScoreCut-Studio-Setup-$v.exe.blockmap" `
+            "dist-desktop/latest.yml" `
+            --title "ScoreCut Studio $tag" `
+            --notes $notes
