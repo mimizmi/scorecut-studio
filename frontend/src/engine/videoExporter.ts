@@ -1,6 +1,6 @@
 import type { ProjectData } from "../types/project";
 import { computeScoreLayout, getResolutionSize } from "./scoreLayout";
-import { renderScoreFrame } from "./scoreRenderer";
+import { preloadWatermarkImage, renderScoreFrame } from "./scoreRenderer";
 import { buildProjectTimeline } from "./timingEngine";
 
 export interface ExportProgress {
@@ -35,9 +35,12 @@ export async function exportProjectVideo(
   onProgress: (p: ExportProgress) => void,
   abortSignal?: AbortSignal
 ): Promise<ExportProgress> {
-  // Explicitly force-load Bravura SMuFL font before rendering frames
+  // Explicitly force-load Bravura SMuFL font & any custom watermark logo image before rendering Frame 0
   await document.fonts.load('60px "Bravura"', "\uE050\uE0A4");
   await document.fonts.ready;
+  if (project.videoConfig.watermarkEnabled && project.videoConfig.watermarkImage) {
+    await preloadWatermarkImage(project.videoConfig.watermarkImage);
+  }
 
   const { width, height } = getResolutionSize(project.videoConfig.resolution);
   const fps = project.videoConfig.fps;

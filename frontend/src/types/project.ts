@@ -137,6 +137,8 @@ export type LayoutMode = "page-flip" | "vertical-scroll";
 export type VideoResolution = "1920x1080" | "1280x720" | "1080x1920" | "2560x1440";
 export type VideoTheme = "concert-ivory" | "pure-white" | "stage-dark" | "midnight-blue";
 export type HighlightStyle = "cursor-and-note" | "note-glow" | "cursor-bar";
+export type WatermarkPosition = "bottom-right" | "bottom-left" | "top-right" | "top-left" | "center";
+export type WatermarkStyle = "subtle" | "badge" | "seal";
 
 export interface VideoConfig {
   viewMode: ViewMode;
@@ -160,6 +162,18 @@ export interface VideoConfig {
   scoreSynthVolume: number;
   metronomeVolume: number;
   jianpuMode: "movable" | "fixed";
+
+  // Authorship & Anti-Piracy Distribution Watermark
+  watermarkEnabled?: boolean;
+  watermarkText?: string;
+  watermarkSubtext?: string;
+  watermarkPosition?: WatermarkPosition;
+  watermarkStyle?: WatermarkStyle;
+  watermarkOpacity?: number;
+  watermarkScale?: number;
+  watermarkTiled?: boolean;
+  watermarkColor?: string;
+  watermarkImage?: string | null;
 }
 
 export interface ProjectData {

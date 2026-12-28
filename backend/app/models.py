@@ -163,6 +163,18 @@ class VideoConfig(BaseModel):
     metronomeVolume: float = Field(default=0.6, ge=0.0, le=2.0)
     jianpuMode: Literal["movable", "fixed"] = "movable"
 
+    # Authorship & Anti-Piracy Distribution Watermark
+    watermarkEnabled: bool = False
+    watermarkText: str = ""
+    watermarkSubtext: str = ""
+    watermarkPosition: Literal["bottom-right", "bottom-left", "top-right", "top-left", "center"] = "bottom-right"
+    watermarkStyle: Literal["subtle", "badge", "seal"] = "badge"
+    watermarkOpacity: float = Field(default=0.48, ge=0.05, le=1.0)
+    watermarkScale: float = Field(default=1.0, ge=0.5, le=2.5)
+    watermarkTiled: bool = False
+    watermarkColor: str = ""
+    watermarkImage: Optional[str] = None
+
     @field_validator("layoutMode", mode="before")
     @classmethod
     def _migrate_layout_mode(cls, v: object) -> str:

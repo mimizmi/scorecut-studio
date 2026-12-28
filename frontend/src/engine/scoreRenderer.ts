@@ -115,6 +115,270 @@ export const THEME_PALETTES: Record<VideoTheme, ThemePalette> = {
   },
 };
 
+// Lightweight synchronous cache for Data-URL watermark logos / seals
+const watermarkImageCache = new Map<string, HTMLImageElement>();
+const watermarkImageListeners = new Set<() => void>();
+
+export function onWatermarkImageReady(cb: () => void): () => void {
+  watermarkImageListeners.add(cb);
+  return () => {
+    watermarkImageListeners.delete(cb);
+  };
+}
+
+export async function preloadWatermarkImage(dataUrl: string | null | undefined): Promise<HTMLImageElement | null> {
+  if (!dataUrl || typeof Image === "undefined") return null;
+  const cached = watermarkImageCache.get(dataUrl);
+  if (cached && cached.complete && cached.naturalWidth > 0) return cached;
+
+  return await new Promise<HTMLImageElement | null>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      watermarkImageCache.set(dataUrl, img);
+      watermarkImageListeners.forEach((fn) => fn());
+      resolve(img);
+    };
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
+
+function getCachedWatermarkImage(dataUrl: string | null | undefined): HTMLImageElement | null {
+  if (!dataUrl || typeof Image === "undefined") return null;
+  const existing = watermarkImageCache.get(dataUrl);
+  if (existing) {
+    return existing.complete && existing.naturalWidth > 0 ? existing : null;
+  }
+  const img = new Image();
+  img.onload = () => {
+    watermarkImageListeners.forEach((fn) => fn());
+  };
+  img.src = dataUrl;
+  watermarkImageCache.set(dataUrl, img);
+  return img.complete && img.naturalWidth > 0 ? img : null;
+}
+
+/**
+ * Render subtle diagonal tiled anti-piracy watermark across the score background
+ * so screenshots cannot easily crop out authorship while keeping notes 100% legible.
+ */
+function drawTiledWatermarkLayer(
+  ctx: CanvasRenderingContext2D,
+  score: ScoreDocument,
+  config: VideoConfig,
+  width: number,
+  height: number,
+  scale: number,
+  palette: ThemePalette
+) {
+  if (!config.watermarkEnabled || !config.watermarkTiled) return;
+  const mainText = (config.watermarkText ?? "").trim() || (score.composer ? `© ${score.composer}` : `© ${score.title}`);
+  const subText = (config.watermarkSubtext ?? "").trim();
+  const fullTileLabel = subText ? `${mainText}  ·  ${subText}` : mainText;
+  if (!fullTileLabel) return;
+
+  const wmScale = Math.max(0.6, Math.min(2.2, config.watermarkScale ?? 1.0));
+  const rawOpacity = Math.max(0.06, Math.min(0.95, config.watermarkOpacity ?? 0.48));
+  // Keep tiled background layer gentle (4.5%..18%) so notation readability stays crystal clear
+  const tileAlpha = Math.max(0.045, Math.min(0.18, rawOpacity * 0.24));
+  const baseCol = (config.watermarkColor ?? "").trim() || palette.ink;
+
+  ctx.save();
+  ctx.globalAlpha = tileAlpha;
+  ctx.fillStyle = baseCol;
+  const fontSize = Math.max(13, Math.round(21 * scale * wmScale));
+  ctx.font = `600 ${fontSize}px "PingFang SC", "Microsoft YaHei UI", "Inter", sans-serif`;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+
+  const textW = ctx.measureText(fullTileLabel).width;
+  const stepX = Math.max(Math.round(280 * scale), Math.round(textW + 135 * scale));
+  const stepY = Math.max(Math.round(165 * scale), Math.round(fontSize * 6.8));
+
+  ctx.translate(width / 2, height / 2);
+  ctx.rotate((-21 * Math.PI) / 180);
+
+  const diag = Math.hypot(width, height);
+  let rowIdx = 0;
+  for (let y = -diag * 0.6; y <= diag * 0.6; y += stepY) {
+    const xShift = (rowIdx % 2) * (stepX * 0.5);
+    for (let x = -diag * 0.65; x <= diag * 0.65; x += stepX) {
+      ctx.fillText(fullTileLabel, x + xShift, y);
+    }
+    rowIdx++;
+  }
+  ctx.restore();
+}
+
+/**
+ * Render primary authorship / copyright corner or center watermark (supports Subtle Ink,
+ * Broadcast Capsule Badge, Traditional Vermilion Chinese Seal, and custom Logo/Avatar/QR image).
+ */
+function drawAuthorshipWatermarkOverlay(
+  ctx: CanvasRenderingContext2D,
+  score: ScoreDocument,
+  config: VideoConfig,
+  layout: ScoreLayout,
+  palette: ThemePalette
+) {
+  if (!config.watermarkEnabled) return;
+
+  const mainText =
+    (config.watermarkText ?? "").trim() ||
+    (config.watermarkImage ? "" : score.composer ? `© ${score.composer}` : `© ${score.title}`);
+  const subText = (config.watermarkSubtext ?? "").trim();
+  const logoImg = getCachedWatermarkImage(config.watermarkImage);
+
+  if (!mainText && !subText && !logoImg) return;
+
+  const { width, height, scale } = layout;
+  const isPortrait = height > width;
+  const pos = config.watermarkPosition ?? "bottom-right";
+  const style = config.watermarkStyle ?? "badge";
+  const wmScale = Math.max(0.6, Math.min(2.2, config.watermarkScale ?? 1.0));
+  const opacity = Math.max(0.08, Math.min(0.98, config.watermarkOpacity ?? 0.48));
+  const customCol = (config.watermarkColor ?? "").trim();
+
+  const mainFontPx = Math.max(12, Math.round(18 * scale * wmScale));
+  const subFontPx = Math.max(10, Math.round(13.5 * scale * wmScale));
+  const mainFont =
+    style === "seal"
+      ? `700 ${mainFontPx}px "STKaiti", "KaiTi", "Songti SC", "SimSun", "PingFang SC", serif`
+      : `600 ${mainFontPx}px "PingFang SC", "Microsoft YaHei UI", "Inter", sans-serif`;
+  const subFont = `500 ${subFontPx}px "PingFang SC", "Microsoft YaHei UI", "Inter", sans-serif`;
+
+  ctx.save();
+  ctx.font = mainFont;
+  const mainW = mainText ? ctx.measureText(mainText).width : 0;
+  ctx.font = subFont;
+  const subW = subText ? ctx.measureText(subText).width : 0;
+
+  const textBlockW = Math.max(mainW, subW);
+  const lineGap = mainText && subText ? Math.round(4 * scale * wmScale) : 0;
+  const textBlockH =
+    (mainText ? mainFontPx * 1.15 : 0) + (subText ? subFontPx * 1.15 : 0) + lineGap;
+
+  const logoSize = logoImg
+    ? Math.max(
+        Math.round(26 * scale * wmScale),
+        Math.round(Math.max(textBlockH, mainFontPx * 1.55))
+      )
+    : 0;
+  const logoGap = logoImg && (mainText || subText) ? Math.round(10 * scale * wmScale) : 0;
+
+  const padX =
+    style === "subtle"
+      ? Math.round(6 * scale * wmScale)
+      : Math.round(14 * scale * wmScale);
+  const padY =
+    style === "subtle"
+      ? Math.round(4 * scale * wmScale)
+      : Math.round(9 * scale * wmScale);
+
+  const boxW = Math.round(logoSize + logoGap + textBlockW + padX * 2);
+  const boxH = Math.round(Math.max(logoSize, textBlockH) + padY * 2);
+
+  const marginX = Math.round((isPortrait ? 38 : 54) * scale);
+  const topSafeY = Math.round(20 * scale);
+  const bottomSafeY =
+    (config.showProgressBar ? layout.footerHeight : Math.round(16 * scale)) +
+    Math.round(14 * scale);
+
+  let bx = width - marginX - boxW;
+  let by = height - bottomSafeY - boxH;
+  if (pos === "bottom-left") {
+    bx = marginX;
+    by = height - bottomSafeY - boxH;
+  } else if (pos === "top-right") {
+    bx = width - marginX - boxW;
+    by = topSafeY;
+  } else if (pos === "top-left") {
+    bx = marginX;
+    by = topSafeY;
+  } else if (pos === "center") {
+    bx = Math.round((width - boxW) / 2);
+    by = Math.round((height - boxH) / 2);
+  }
+
+  ctx.globalAlpha = opacity;
+
+  // Draw Container Background / Border per Style
+  if (style === "badge") {
+    ctx.fillStyle = palette.isDark ? "rgba(15, 23, 42, 0.72)" : "rgba(255, 255, 255, 0.78)";
+    ctx.strokeStyle = customCol
+      ? hexToRgba(customCol, 0.42)
+      : palette.isDark
+        ? "rgba(148, 163, 184, 0.34)"
+        : "rgba(30, 41, 59, 0.22)";
+    ctx.lineWidth = Math.max(1.2, 1.4 * scale);
+    drawRoundedRect(ctx, bx, by, boxW, boxH, Math.min(boxH / 2, Math.round(11 * scale * wmScale)));
+    ctx.fill();
+    ctx.stroke();
+  } else if (style === "seal") {
+    const sealCol = customCol || (palette.isDark ? "#f87171" : "#b91c1c");
+    ctx.fillStyle = palette.isDark ? "rgba(127, 29, 29, 0.24)" : "rgba(254, 242, 242, 0.82)";
+    ctx.strokeStyle = sealCol;
+    ctx.lineWidth = Math.max(2, 2.2 * scale);
+    drawRoundedRect(ctx, bx, by, boxW, boxH, Math.round(4 * scale));
+    ctx.fill();
+    ctx.stroke();
+    const inset = Math.max(2.5, Math.round(3.2 * scale));
+    ctx.lineWidth = Math.max(0.9, 1.0 * scale);
+    drawRoundedRect(ctx, bx + inset, by + inset, boxW - inset * 2, boxH - inset * 2, Math.round(2 * scale));
+    ctx.stroke();
+  }
+
+  const fgCol =
+    customCol ||
+    (style === "seal" ? (palette.isDark ? "#fca5a5" : "#b91c1c") : palette.ink);
+  const subCol =
+    customCol
+      ? hexToRgba(customCol, 0.85)
+      : style === "seal"
+        ? palette.isDark
+          ? "#fecaca"
+          : "#991b1b"
+        : palette.mutedInk;
+
+  let contentX = bx + padX;
+  const centerY = by + boxH / 2;
+
+  if (logoImg && logoSize > 0) {
+    const ly = Math.round(centerY - logoSize / 2);
+    ctx.save();
+    drawRoundedRect(ctx, contentX, ly, logoSize, logoSize, Math.round(5 * scale));
+    ctx.clip();
+    ctx.drawImage(logoImg, contentX, ly, logoSize, logoSize);
+    ctx.restore();
+    contentX += logoSize + logoGap;
+  }
+
+  if (mainText || subText) {
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    if (mainText && subText) {
+      const topLineY = centerY - textBlockH / 2 + (mainFontPx * 1.15) / 2;
+      const botLineY = topLineY + (mainFontPx * 1.15) / 2 + lineGap + (subFontPx * 1.15) / 2;
+      ctx.font = mainFont;
+      ctx.fillStyle = fgCol;
+      ctx.fillText(mainText, contentX, topLineY);
+      ctx.font = subFont;
+      ctx.fillStyle = subCol;
+      ctx.fillText(subText, contentX, botLineY);
+    } else if (mainText) {
+      ctx.font = mainFont;
+      ctx.fillStyle = fgCol;
+      ctx.fillText(mainText, contentX, centerY);
+    } else if (subText) {
+      ctx.font = subFont;
+      ctx.fillStyle = subCol;
+      ctx.fillText(subText, contentX, centerY);
+    }
+  }
+
+  ctx.restore();
+}
+
 const SMUFL = {
   trebleClef: "\uE050",
   bassClef: "\uE062",
@@ -1547,6 +1811,9 @@ export function renderScoreFrame(
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, width, height);
 
+  // 1b. Optional Tiled Anti-Piracy Diagonal Background Watermark
+  drawTiledWatermarkLayer(ctx, score, config, width, height, scale, palette);
+
   const loc = locatePlayhead(timeline, opts.timeSec);
   const activeMeasure = layout.measuresByIndex[loc.measureIndex] ?? layout.measuresByIndex[0];
   const autoPageIndex = isVerticalScroll ? 0 : activeMeasure ? activeMeasure.pageIndex : 0;
@@ -2251,6 +2518,9 @@ export function renderScoreFrame(
     );
     ctx.restore();
   }
+
+  // 8. Authorship / Copyright Watermark Overlay (WYSIWYG in live preview & MP4 video export!)
+  drawAuthorshipWatermarkOverlay(ctx, score, config, layout, palette);
 
   return { activePageIndex, scrollOffsetY, maxScrollY };
 }

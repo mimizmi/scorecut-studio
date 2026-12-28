@@ -18,7 +18,12 @@ import {
 import { audioEngine } from "../engine/audioEngine";
 import { formatPitchLabel } from "../engine/musicTheory";
 import { computeScoreLayout, getResolutionSize } from "../engine/scoreLayout";
-import { hitTestScoreCanvas, renderScoreFrame, type CanvasHitResult } from "../engine/scoreRenderer";
+import {
+  hitTestScoreCanvas,
+  onWatermarkImageReady,
+  renderScoreFrame,
+  type CanvasHitResult,
+} from "../engine/scoreRenderer";
 import {
   buildProjectTimeline,
   hasRepeatEnd,
@@ -100,9 +105,11 @@ export const PreviewStage: React.FC = () => {
     void document.fonts.load('60px "Bravura"', "\uE050\uE0A4").then(bump);
     void document.fonts.ready.then(bump);
     document.fonts.addEventListener("loadingdone", bump);
+    const unsubWatermark = onWatermarkImageReady(bump);
     return () => {
       active = false;
       document.fonts.removeEventListener("loadingdone", bump);
+      unsubWatermark();
     };
   }, []);
 

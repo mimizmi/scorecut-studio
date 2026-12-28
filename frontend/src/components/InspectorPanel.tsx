@@ -1,6 +1,8 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  BookmarkCheck,
   FileMusic,
+  ImagePlus,
   LayoutGrid,
   Music,
   Palette,
@@ -8,6 +10,7 @@ import {
   Plus,
   Repeat,
   Rows3,
+  ShieldCheck,
   Trash2,
   Volume2,
   VolumeX,
@@ -30,7 +33,16 @@ import type {
   NavJumpType,
   StepName,
   VideoTheme,
+  WatermarkPosition,
+  WatermarkStyle,
 } from "../types/project";
+import {
+  clearWatermarkPreset,
+  hasSavedWatermarkPreset,
+  imageFileToWatermarkDataUrl,
+  loadWatermarkPreset,
+  saveWatermarkPreset,
+} from "../utils/watermarkPreset";
 
 type TabId = "note" | "structure" | "score" | "video";
 
@@ -110,6 +122,9 @@ export const InspectorPanel: React.FC = () => {
   const updatePart = useStudioStore((s) => s.updatePart);
   const seekTo = useStudioStore((s) => s.seekTo);
   const setSelection = useStudioStore((s) => s.setSelection);
+  const showToast = useStudioStore((s) => s.showToast);
+  const wmFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [hasWmPreset, setHasWmPreset] = useState<boolean>(() => hasSavedWatermarkPreset());
 
   const timeline = useMemo(() => (project ? buildProjectTimeline(project) : null), [project]);
   const voltaSpans = useMemo(
@@ -1650,6 +1665,349 @@ export const InspectorPanel: React.FC = () => {
                   />
                 </label>
               ))}
+            </section>
+
+            {/* Authorship & Anti-Piracy Distribution Watermark */}
+            <section className="space-y-2.5 bg-[#181c28] rounded-lg p-3 border border-[#252c3f]">
+              <div className="flex items-center justify-between gap-1">
+                <div className="flex items-center gap-1.5">
+                  <ShieldCheck className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                  <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-200">
+                    著作与分发防盗水印
+                  </h3>
+                </div>
+                <label className="flex items-center gap-1.5 cursor-pointer text-[11px] text-amber-300 font-medium">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(videoConfig.watermarkEnabled)}
+                    onChange={(e) => {
+                      const nextOn = e.target.checked;
+                      if (
+                        nextOn &&
+                        !(videoConfig.watermarkText ?? "").trim() &&
+                        !videoConfig.watermarkImage
+                      ) {
+                        const saved = loadWatermarkPreset();
+                        if (saved && (saved.watermarkText || saved.watermarkImage)) {
+                          updateVideoConfig({ watermarkEnabled: true, ...saved });
+                          return;
+                        }
+                        const autoText = score.composer?.trim()
+                          ? `© ${score.composer.trim()} · 原创制谱`
+                          : `© ${score.title || project.name} · 原创跟奏谱`;
+                        updateVideoConfig({
+                          watermarkEnabled: true,
+                          watermarkText: autoText,
+                          watermarkStyle: videoConfig.watermarkStyle ?? "badge",
+                          watermarkPosition: videoConfig.watermarkPosition ?? "bottom-right",
+                          watermarkOpacity: videoConfig.watermarkOpacity ?? 0.55,
+                        });
+                        return;
+                      }
+                      updateVideoConfig({ watermarkEnabled: nextOn });
+                    }}
+                    className="rounded accent-amber-500 w-3.5 h-3.5"
+                  />
+                  <span>启用水印</span>
+                </label>
+              </div>
+
+              {videoConfig.watermarkEnabled ? (
+                <div className="space-y-2.5 pt-0.5">
+                  {/* Style Pills */}
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">水印视觉样式</label>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          { id: "badge", label: "胶囊角标" },
+                          { id: "subtle", label: "极简压印" },
+                          { id: "seal", label: "国风朱印" },
+                        ] as Array<{ id: WatermarkStyle; label: string }>
+                      ).map((st) => (
+                        <button
+                          key={st.id}
+                          onClick={() => updateVideoConfig({ watermarkStyle: st.id })}
+                          className={`py-1.5 rounded border text-[11px] font-medium transition ${
+                            (videoConfig.watermarkStyle ?? "badge") === st.id
+                              ? st.id === "seal"
+                                ? "bg-rose-600/25 border-rose-400 text-rose-200"
+                                : "bg-amber-500/25 border-amber-400 text-amber-200"
+                              : "bg-[#0f121a] border-[#283044] text-zinc-400 hover:text-zinc-200"
+                          }`}
+                        >
+                          {st.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Primary Authorship Text */}
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="text-zinc-400">著作署名主文案</span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={() =>
+                            updateVideoConfig({
+                              watermarkText: score.composer?.trim()
+                                ? `© ${score.composer.trim()}`
+                                : `© ${score.title || project.name}`,
+                            })
+                          }
+                          className="text-amber-400 hover:text-amber-300"
+                          title="一键读取曲谱作者信息填入"
+                        >
+                          取作者名
+                        </button>
+                        <span className="text-zinc-600">·</span>
+                        <button
+                          onClick={() =>
+                            updateVideoConfig({
+                              watermarkSubtext: "原创制谱 · 未经授权禁止搬运商用",
+                            })
+                          }
+                          className="text-blue-400 hover:text-blue-300"
+                        >
+                          填版权声明
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="text"
+                      placeholder="如：© 竹笛研习社 / @频道名称"
+                      value={videoConfig.watermarkText ?? ""}
+                      onChange={(e) => updateVideoConfig({ watermarkText: e.target.value })}
+                      className="w-full bg-[#0f121a] border border-[#2a3145] rounded px-2 py-1 text-zinc-100 text-xs"
+                    />
+                  </div>
+
+                  {/* Secondary Subtext / Platform Handle */}
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">
+                      副文案 / 分发平台号（可选）
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="如：B站·抖音同名 / 仅供学习跟奏"
+                      value={videoConfig.watermarkSubtext ?? ""}
+                      onChange={(e) => updateVideoConfig({ watermarkSubtext: e.target.value })}
+                      className="w-full bg-[#0f121a] border border-[#2a3145] rounded px-2 py-1 text-zinc-100 text-xs"
+                    />
+                  </div>
+
+                  {/* Custom Logo / Seal / QR Upload */}
+                  <div className="space-y-1">
+                    <label className="block text-[10px] text-zinc-400">
+                      品牌图标 / 印章 / 小二维码（可选，支持透明 PNG）
+                    </label>
+                    <input
+                      ref={wmFileInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        if (!file) return;
+                        try {
+                          const dataUrl = await imageFileToWatermarkDataUrl(file, 256);
+                          updateVideoConfig({ watermarkImage: dataUrl });
+                          showToast("已添加水印图标", "success");
+                        } catch (err) {
+                          showToast(
+                            `水印图片加载失败: ${err instanceof Error ? err.message : String(err)}`,
+                            "error"
+                          );
+                        }
+                      }}
+                    />
+                    {videoConfig.watermarkImage ? (
+                      <div className="flex items-center justify-between bg-[#0f121a] border border-[#2a3145] rounded px-2 py-1.5">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <img
+                            src={videoConfig.watermarkImage}
+                            alt="水印图标"
+                            className="w-7 h-7 rounded object-contain bg-white/10 shrink-0"
+                          />
+                          <span className="text-[11px] text-zinc-300 truncate">已加载自定义图标</span>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            onClick={() => wmFileInputRef.current?.click()}
+                            className="px-1.5 py-0.5 rounded bg-[#20273a] hover:bg-[#2a334c] text-[10px] text-zinc-200"
+                          >
+                            更换
+                          </button>
+                          <button
+                            onClick={() => updateVideoConfig({ watermarkImage: null })}
+                            className="px-1.5 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/30 text-[10px] text-rose-300"
+                          >
+                            移除
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        onClick={() => wmFileInputRef.current?.click()}
+                        className="w-full py-1.5 rounded border border-dashed border-[#343f59] hover:border-amber-400/60 bg-[#0f121a] text-[11px] text-zinc-300 hover:text-amber-200 flex items-center justify-center gap-1.5 transition"
+                      >
+                        <ImagePlus className="w-3.5 h-3.5 text-amber-400" />
+                        <span>上传 Logo / 印章 / 头像</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Corner / Center Position Selector */}
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">角标位置</label>
+                    <div className="grid grid-cols-5 gap-1">
+                      {(
+                        [
+                          { id: "top-left", label: "左上" },
+                          { id: "top-right", label: "右上" },
+                          { id: "center", label: "居中" },
+                          { id: "bottom-left", label: "左下" },
+                          { id: "bottom-right", label: "右下" },
+                        ] as Array<{ id: WatermarkPosition; label: string }>
+                      ).map((pos) => (
+                        <button
+                          key={pos.id}
+                          onClick={() => updateVideoConfig({ watermarkPosition: pos.id })}
+                          className={`py-1 rounded border text-[10px] transition ${
+                            (videoConfig.watermarkPosition ?? "bottom-right") === pos.id
+                              ? "bg-blue-600/25 border-blue-400 text-blue-200 font-medium"
+                              : "bg-[#0f121a] border-[#283044] text-zinc-400 hover:text-zinc-200"
+                          }`}
+                        >
+                          {pos.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Full-Screen Diagonal Anti-Piracy Tiled Overlay */}
+                  <label className="flex items-center justify-between py-1 px-2 rounded bg-[#0f121a] border border-[#262e42] cursor-pointer text-[11px] text-zinc-200">
+                    <span>铺设全屏斜向防盗暗纹（防截屏裁切）</span>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(videoConfig.watermarkTiled)}
+                      onChange={(e) => updateVideoConfig({ watermarkTiled: e.target.checked })}
+                      className="rounded accent-amber-500 w-3.5 h-3.5"
+                    />
+                  </label>
+
+                  {/* Opacity & Scale Sliders */}
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <div className="flex items-center justify-between text-[10px] text-zinc-400 mb-1">
+                        <span>不透明度</span>
+                        <span className="font-mono text-amber-300">
+                          {Math.round((videoConfig.watermarkOpacity ?? 0.48) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.1}
+                        max={0.95}
+                        step={0.05}
+                        value={videoConfig.watermarkOpacity ?? 0.48}
+                        onChange={(e) =>
+                          updateVideoConfig({ watermarkOpacity: Number(e.target.value) })
+                        }
+                        className="w-full"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between text-[10px] text-zinc-400 mb-1">
+                        <span>水印缩放</span>
+                        <span className="font-mono text-blue-300">
+                          {Math.round((videoConfig.watermarkScale ?? 1.0) * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0.7}
+                        max={1.8}
+                        step={0.05}
+                        value={videoConfig.watermarkScale ?? 1.0}
+                        onChange={(e) =>
+                          updateVideoConfig({ watermarkScale: Number(e.target.value) })
+                        }
+                        className="w-full"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Color Mode + Save/Load Default Creator Template */}
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <div className="flex items-center gap-1.5 text-[10px] text-zinc-400">
+                      <span>颜色：</span>
+                      <input
+                        type="color"
+                        value={videoConfig.watermarkColor || "#b91c1c"}
+                        onChange={(e) => updateVideoConfig({ watermarkColor: e.target.value })}
+                        className="w-5 h-5 rounded bg-transparent cursor-pointer border-0"
+                        title="自定义水印颜色"
+                      />
+                      {videoConfig.watermarkColor ? (
+                        <button
+                          onClick={() => updateVideoConfig({ watermarkColor: "" })}
+                          className="text-zinc-400 hover:text-white underline"
+                        >
+                          恢复自动配色
+                        </button>
+                      ) : (
+                        <span className="text-zinc-500">跟随主题</span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 pt-1 border-t border-[#232a3d]">
+                    <button
+                      onClick={() => {
+                        saveWatermarkPreset(videoConfig);
+                        setHasWmPreset(true);
+                        showToast("已保存为默认著作水印模板，新建项目可一键套用！", "success");
+                      }}
+                      className="flex-1 py-1.5 px-2 rounded bg-[#10141f] hover:bg-[#1e263b] border border-[#2a334a] text-[10px] text-amber-300 flex items-center justify-center gap-1 transition"
+                    >
+                      <BookmarkCheck className="w-3 h-3" />
+                      <span>存为默认</span>
+                    </button>
+                    <button
+                      disabled={!hasWmPreset}
+                      onClick={() => {
+                        const preset = loadWatermarkPreset();
+                        if (preset) {
+                          updateVideoConfig({ watermarkEnabled: true, ...preset });
+                          showToast("已套用默认著作水印模板", "success");
+                        }
+                      }}
+                      className="flex-1 py-1.5 px-2 rounded bg-[#10141f] hover:bg-[#1e263b] border border-[#2a334a] text-[10px] text-zinc-300 disabled:opacity-35 transition"
+                    >
+                      套用默认
+                    </button>
+                    {hasWmPreset && (
+                      <button
+                        onClick={() => {
+                          clearWatermarkPreset();
+                          setHasWmPreset(false);
+                          showToast("已清除保存的默认水印模板", "info");
+                        }}
+                        className="py-1.5 px-2 rounded bg-[#10141f] hover:bg-rose-500/20 border border-[#2a334a] text-[10px] text-rose-300 transition"
+                        title="清除本地保存的默认水印模板"
+                      >
+                        清除
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="text-[10px] text-zinc-500 leading-relaxed">
+                  开启后可在预览与导出的跟奏视频中添加创作者署名、Logo/印章或全屏防盗斜向暗纹，便于多平台分发保护原创制谱成果。
+                </div>
+              )}
             </section>
           </>
         )}

@@ -1,5 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, Download, Film, Loader2, Magnet, X } from "lucide-react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  Film,
+  ImagePlus,
+  Loader2,
+  Magnet,
+  ShieldCheck,
+  X,
+} from "lucide-react";
 import { api } from "../api/client";
 import {
   buildProjectTimeline,
@@ -8,7 +18,17 @@ import {
 } from "../engine/timingEngine";
 import { exportProjectVideo, type ExportProgress } from "../engine/videoExporter";
 import { useStudioStore } from "../store/useStudioStore";
-import type { ExportedVideoItem, VideoResolution } from "../types/project";
+import type {
+  ExportedVideoItem,
+  VideoResolution,
+  WatermarkPosition,
+  WatermarkStyle,
+} from "../types/project";
+import {
+  imageFileToWatermarkDataUrl,
+  loadWatermarkPreset,
+  saveWatermarkPreset,
+} from "../utils/watermarkPreset";
 
 interface ExportModalProps {
   open: boolean;
@@ -34,6 +54,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
   const [exporting, setExporting] = useState(false);
   const [history, setHistory] = useState<ExportedVideoItem[]>([]);
   const abortRef = useRef<AbortController | null>(null);
+  const wmUploadRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (open && project) {
@@ -241,6 +262,199 @@ export const ExportModal: React.FC<ExportModalProps> = ({ open, onClose }) => {
               <span className="font-mono text-zinc-300">{formatTimecode(estDur)}</span>（共{" "}
               <span className="font-mono text-zinc-300">{estFrames}</span> 帧 · H.264 / AAC）
             </div>
+          </div>
+
+          {/* Authorship & Copyright Watermark Quick Setup for Video Distribution */}
+          <div className="p-3.5 rounded-lg bg-[#10141e] border border-[#252c3f] space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-200">
+                <ShieldCheck className="w-3.5 h-3.5 text-amber-400" />
+                <span>著作水印与防盗分发设置</span>
+              </div>
+              <label className="flex items-center gap-1.5 cursor-pointer text-amber-300 font-medium">
+                <input
+                  type="checkbox"
+                  disabled={exporting}
+                  checked={Boolean(vc.watermarkEnabled)}
+                  onChange={(e) => {
+                    const nextOn = e.target.checked;
+                    if (nextOn && !(vc.watermarkText ?? "").trim() && !vc.watermarkImage) {
+                      const saved = loadWatermarkPreset();
+                      if (saved && (saved.watermarkText || saved.watermarkImage)) {
+                        updateVideoConfig({ watermarkEnabled: true, ...saved });
+                        return;
+                      }
+                      const autoText = project.score.composer?.trim()
+                        ? `© ${project.score.composer.trim()} · 原创制谱`
+                        : `© ${project.score.title || project.name} · 原创跟奏谱`;
+                      updateVideoConfig({
+                        watermarkEnabled: true,
+                        watermarkText: autoText,
+                        watermarkStyle: vc.watermarkStyle ?? "badge",
+                        watermarkPosition: vc.watermarkPosition ?? "bottom-right",
+                        watermarkOpacity: vc.watermarkOpacity ?? 0.55,
+                      });
+                      return;
+                    }
+                    updateVideoConfig({ watermarkEnabled: nextOn });
+                  }}
+                  className="accent-amber-500"
+                />
+                <span>附带著作水印</span>
+              </label>
+            </div>
+
+            {vc.watermarkEnabled ? (
+              <div className="space-y-2.5 pt-0.5">
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">署名主文案</label>
+                    <input
+                      type="text"
+                      disabled={exporting}
+                      placeholder="如：© 创作者名称 · 原创制谱"
+                      value={vc.watermarkText ?? ""}
+                      onChange={(e) => updateVideoConfig({ watermarkText: e.target.value })}
+                      className="w-full bg-[#0e1119] border border-[#2a3145] rounded px-2.5 py-1 text-zinc-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">副文案 / 平台账号（可选）</label>
+                    <input
+                      type="text"
+                      disabled={exporting}
+                      placeholder="如：B站/抖音同名 · 禁止盗用"
+                      value={vc.watermarkSubtext ?? ""}
+                      onChange={(e) => updateVideoConfig({ watermarkSubtext: e.target.value })}
+                      className="w-full bg-[#0e1119] border border-[#2a3145] rounded px-2.5 py-1 text-zinc-100"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2.5">
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">水印样式</label>
+                    <select
+                      disabled={exporting}
+                      value={vc.watermarkStyle ?? "badge"}
+                      onChange={(e) =>
+                        updateVideoConfig({ watermarkStyle: e.target.value as WatermarkStyle })
+                      }
+                      className="w-full bg-[#0e1119] border border-[#2a3145] rounded px-2 py-1 text-zinc-100"
+                    >
+                      <option value="badge">胶囊角标</option>
+                      <option value="subtle">极简压印</option>
+                      <option value="seal">国风朱印</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">展示位置</label>
+                    <select
+                      disabled={exporting}
+                      value={vc.watermarkPosition ?? "bottom-right"}
+                      onChange={(e) =>
+                        updateVideoConfig({
+                          watermarkPosition: e.target.value as WatermarkPosition,
+                        })
+                      }
+                      className="w-full bg-[#0e1119] border border-[#2a3145] rounded px-2 py-1 text-zinc-100"
+                    >
+                      <option value="bottom-right">画面右下角</option>
+                      <option value="bottom-left">画面左下角</option>
+                      <option value="top-right">画面右上角</option>
+                      <option value="top-left">画面左上角</option>
+                      <option value="center">画面正中央</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] text-zinc-400 mb-1">
+                      不透明度 ({Math.round((vc.watermarkOpacity ?? 0.48) * 100)}%)
+                    </label>
+                    <input
+                      type="range"
+                      disabled={exporting}
+                      min={0.1}
+                      max={0.95}
+                      step={0.05}
+                      value={vc.watermarkOpacity ?? 0.48}
+                      onChange={(e) =>
+                        updateVideoConfig({ watermarkOpacity: Number(e.target.value) })
+                      }
+                      className="w-full mt-1.5"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                  <label className="flex items-center gap-2 cursor-pointer text-zinc-300">
+                    <input
+                      type="checkbox"
+                      disabled={exporting}
+                      checked={Boolean(vc.watermarkTiled)}
+                      onChange={(e) => updateVideoConfig({ watermarkTiled: e.target.checked })}
+                      className="accent-amber-500"
+                    />
+                    <span>同时叠加全屏防盗斜向暗纹</span>
+                  </label>
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      ref={wmUploadRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        if (!file) return;
+                        try {
+                          const dataUrl = await imageFileToWatermarkDataUrl(file, 256);
+                          updateVideoConfig({ watermarkImage: dataUrl });
+                          showToast("已设置水印图标", "success");
+                        } catch (err) {
+                          showToast(
+                            `图标读取失败: ${err instanceof Error ? err.message : String(err)}`,
+                            "error"
+                          );
+                        }
+                      }}
+                    />
+                    {vc.watermarkImage ? (
+                      <button
+                        disabled={exporting}
+                        onClick={() => updateVideoConfig({ watermarkImage: null })}
+                        className="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-[11px]"
+                      >
+                        移除水印图标
+                      </button>
+                    ) : (
+                      <button
+                        disabled={exporting}
+                        onClick={() => wmUploadRef.current?.click()}
+                        className="px-2 py-0.5 rounded bg-[#1b2234] hover:bg-[#252f47] text-zinc-200 text-[11px] flex items-center gap-1"
+                      >
+                        <ImagePlus className="w-3 h-3 text-amber-400" />
+                        <span>加图标/印章</span>
+                      </button>
+                    )}
+                    <button
+                      disabled={exporting}
+                      onClick={() => {
+                        saveWatermarkPreset(vc);
+                        showToast("已保存为默认著作水印模板", "success");
+                      }}
+                      className="px-2 py-0.5 rounded bg-[#1b2234] hover:bg-[#252f47] text-amber-300 text-[11px]"
+                    >
+                      存为默认
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="text-[11px] text-zinc-500">
+                未启用（勾选右侧「附带著作水印」即可在导出视频中加入作者署名、国风朱印、品牌图标或防盗谱暗纹）
+              </div>
+            )}
           </div>
 
           {/* Live Progress Bar */}
